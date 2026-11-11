@@ -1,6 +1,15 @@
-"""Golden correctness and determinism tests for WKV-7 Metal backward."""
+"""Golden correctness and determinism tests for WKV-7 Metal backward.
+
+    python tests/test_wkv7_backward.py        # как остальные гейты
+    pytest tests/test_wkv7_backward.py
+"""
+
+import os
+import sys
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mlx.core as mx
 
@@ -166,3 +175,21 @@ def test_backward_is_bitwise_deterministic():
                     f"dispatch {run_index}"
                 ),
             )
+
+
+# Запуск скриптом, как у остальных гейтов (11.11): раньше в файле были только функции test_*,
+# и `python tests/test_wkv7_backward.py` -- записанный способ запуска гейтов -- не исполнял
+# ничего и возвращал 0.
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    assert fns, "в файле нет тестов"
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+            print(f"  ok    {fn.__name__}")
+        except AssertionError as e:
+            failed += 1
+            print(f"  FAIL  {fn.__name__}: {str(e)[:300]}")
+    print(f"\n{len(fns) - failed}/{len(fns)} passed")
+    sys.exit(1 if failed else 0)
