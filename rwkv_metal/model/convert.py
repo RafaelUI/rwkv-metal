@@ -63,7 +63,7 @@ class _LazyTensor:
                 arr = mx.array(np.frombuffer(sub, np.uint16).copy()).view(mx.bfloat16)
             else:
                 arr = mx.array(np.frombuffer(sub, self._storage.dt).copy())
-            self._cached = arr.reshape(tuple(self._size)) if self._size else arr
+            self._cached = arr.reshape(tuple(self._size))     # и для ранга 0: () -- не (1,)
         return self._cached
 
 

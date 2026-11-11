@@ -10,7 +10,7 @@ builtins.exec) и получить его вызов с аргументами �
   1. файл, чей pickle вызывает os.makedirs(<метка>), читается (или отказывает) БЕЗ появления
      метки; то же через builtins.exec и через posix.system;
   2. обычный словарь тензоров (torch.save; fp32 / fp16 / bf16 / int64, срез со сдвигом в общем
-     хранилище, nn.Parameter) читается побитно как torch.load;
+     хранилище, nn.Parameter, тензор ранга 0) читается побитно как torch.load;
   3. настоящий чекпоинт (.testdata 0.1B, если есть) -- все тензоры побитно как torch.load;
   4. find_class не импортирует незнакомые модули (sys.modules не растёт).
 
@@ -45,6 +45,9 @@ MUTATIONS = {
     # сдвиг внутри хранилища потерян
     "offset":   ("            start = self._offset * self._storage.isz",
                  "            start = 0"),
+    # тензор ранга 0 остался формы (1,)
+    "rank0":    ("            self._cached = arr.reshape(tuple(self._size))",
+                 "            self._cached = arr.reshape(tuple(self._size)) if self._size else arr"),
     # bf16 прочитан как fp16
     "bf16":     ("    'BFloat16Storage': ('bf16', 2),", "    'BFloat16Storage': (np.float16, 2),"),
 }
@@ -93,7 +96,7 @@ def _evil_pth(path, module, name, args):
 
 
 def _bits(a):
-    a = np.asarray(a)
+    a = np.atleast_1d(np.asarray(a))           # вид байтами у массива ранга 0 numpy не даёт
     return a.view(np.uint8) if a.dtype != np.bool_ else a.astype(np.uint8)
 
 
@@ -154,6 +157,7 @@ def main():
         "view": base[2:5, 1:7][1:],            # сдвиг в общем хранилище (несмежный по строкам -- contiguous ниже)
         "tail": base.reshape(-1)[17:29],       # смежный срез со сдвигом
         "param": torch.nn.Parameter(torch.randn(3, 3, generator=g)),
+        "scalar": torch.tensor(2.5),            # ранг 0: форма (), а не (1,)
     }
     sd["view"] = sd["view"].contiguous()
     path = os.path.join(tmp, "plain.pth")
@@ -167,7 +171,7 @@ def main():
         assert tuple(got[k].shape) == tuple(t.shape), (k, got[k].shape, t.shape)
         assert _same_dtype(got[k], t), "%s: тип %s вместо %s" % (k, got[k].dtype, t.dtype)
         assert np.array_equal(_mx_bits(got[k]), _torch_bits(t)), "%s: байты разошлись" % k
-    print("  2. словарь тензоров (fp32, fp16, bf16, int64, срез со сдвигом, Parameter) -- побитно как torch.load")
+    print("  2. словарь тензоров (fp32, fp16, bf16, int64, срез со сдвигом, Parameter, скаляр) -- побитно как torch.load")
 
     # 3. настоящий чекпоинт
     if os.path.exists(PTH):
