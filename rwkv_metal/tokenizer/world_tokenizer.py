@@ -1,5 +1,8 @@
 """RWKV World tokenizer (TRIE), чистый Python, без torch."""
 
+from ast import literal_eval
+
+
 class TRIE:
     __slots__ = tuple("ch,to,values,front".split(","))
     def __init__(self, front=None, ch=None):
@@ -35,7 +38,10 @@ class WorldTokenizer:
         with open(file_name, "r", encoding="utf-8") as f:
             for l in f:
                 idx = int(l[:l.index(' ')])
-                x = eval(l[l.index(' '):l.rindex(' ')])
+                # literal_eval, а не eval (11.11): строка словаря -- литерал str / bytes, и
+                # исполнять файл словаря как код незачем. Таблица токенов та же побайтно
+                # (rwkv-metal/tests/test_world_vocab_parse.py).
+                x = literal_eval(l[l.index(' '):l.rindex(' ')])
                 x = x.encode("utf-8") if isinstance(x, str) else x
                 assert isinstance(x, bytes) and len(x) == int(l[l.rindex(' '):])
                 self.idx2token[idx] = x
