@@ -67,6 +67,18 @@ class _LazyTensor:
         return self._cached
 
 
+# torch.save словаря с nn.Parameter пишет тензор через эти функции: параметр -- тот же тензор
+_PARAM_REBUILD = ('_rebuild_parameter', '_rebuild_parameter_with_state')
+
+
+def _rebuild_parameter(data, *a, **k):
+    return data
+
+
+def _stub(*a, **k):
+    return None
+
+
 def _load_pth_lazy(path) -> dict:
     """dict[str, _LazyTensor] -- дёшево (только pickle-метаданные, без
     чтения содержимого storage-файлов из zip)."""
@@ -86,10 +98,14 @@ def _load_pth_lazy(path) -> dict:
                 return OrderedDict
             if mod == 'torch' and name == 'Size':
                 return tuple
-            try:
-                return super().find_class(mod, name)
-            except Exception:
-                return lambda *a, **k: None
+            if mod == 'torch._utils' and name in _PARAM_REBUILD:
+                return _rebuild_parameter
+            # Всё остальное НЕ импортируется (11.11). Штатный find_class отдал бы файлу любой
+            # вызываемый объект процесса (os.system, builtins.exec), и pickle вызвал бы его с
+            # аргументами из файла: чтение .pth исполняло бы код из .pth. Здесь разбирается
+            # только словарь тензоров; незнакомое имя -- заглушка, как раньше было при
+            # неудачном импорте. Гейт: tests/test_pth_unpickler.py.
+            return _stub
         def persistent_load(self, pid):
             assert pid[0] == 'storage', pid[0]
             _, dt, isz = pid[1]
