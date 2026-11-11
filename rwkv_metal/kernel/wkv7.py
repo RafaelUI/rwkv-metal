@@ -11,6 +11,8 @@ wkv7.py — публичный слой WKV-7 ядра (forward / backward / inf
 Все тензоры имеют форму [B, T, H, D], где D == HEAD_SIZE (64).
 Обучение использует checkpoint-kernel (один fwd + один bwd вызов на весь T).
 """
+import os
+
 import mlx.core as mx
 
 from .wkv7_checkpoint import make_wkv7_checkpoint, make_wkv7_checkpoint_with_state
@@ -217,12 +219,89 @@ constant uint H_C         = {H};
     _infer_cache[key] = kern
     return kern
 
+# ── Длина ВХОДОМ ядра (11.11), ПО ВЫБОРУ ─────────────────────────────────────
+# Ядро выше зашивает T константой в исходник, кеш -- по (H, T): каждая длина, которой на
+# этой машине ещё не было, -- компиляция шейдера, и кеш ядер процесса растёт с числом
+# длин. Здесь длина приходит входом `tlen`, ядро одно на число голов. Порт
+# wkv7SequenceKernel из SwiftRWKV (Sources/RWKVKernel/WKV7.swift). Арифметика шага и её
+# порядок те же -- выход ПОБИТНО равен ядру с константой (гейт tests/test_wkv7_infer_seq.py).
+#
+# Замер (M4, H 32, один процесс, плечи вперемежку, 3 прогона; WKV-kvant/review_1111):
+#   первый вызов на длине, которой на машине не было: константа 49…77 мс, длина входом
+#     3…28 мс -- разница ~50 мс на длину. Платится ОДИН РАЗ НА МАШИНУ: системный кеш
+#     шейдеров Metal переживает процесс, и в новом процессе та же длина стоит одинаково
+#     у обоих ядер (20 против 18 мс при T ~4000);
+#   установившийся вызов: T 64 -- 0.99…1.01 к константе, T 500…512 -- 1.004…1.017,
+#     T 2048 -- 0.998…1.018. На T ~512 длина входом медленнее примерно на 1 %
+#     (знак один во всех прогонах), на прочих длинах -- в шуме.
+#
+# УМОЛЧАНИЕ -- ВЫКЛЮЧЕНО: это путь эталона инференса (rwkv-quant зовёт wkv7_infer на
+# префилле), и менять его умолчание -- решение владельца. WKV_INFER_SEQ=1 или
+# wkv7.INFER_SEQ = True включает; флаг читается на каждый вызов -- A/B в одном процессе.
+# T == 1 при любом значении флага идёт ядром с константой: шаг декода не меняется.
+INFER_SEQ = os.environ.get("WKV_INFER_SEQ", "0") != "0"
+
+_infer_seq_cache = {}
+
+def _get_infer_seq_kernel(H: int):
+    if H in _infer_seq_cache: return _infer_seq_cache[H]
+    hdr = f"""
+constant uint HEAD_SIZE_C = {HEAD_SIZE};
+constant uint H_C         = {H};
+"""
+    body = r"""
+    uint dv   = thread_position_in_threadgroup.y;
+    uint bhi  = threadgroup_position_in_grid.x;
+    uint bi   = bhi / H_C; uint hi = bhi % H_C;
+    uint T    = tlen[0];
+
+    threadgroup float a_sh[HEAD_SIZE_C], w_sh[HEAD_SIZE_C], k_sh[HEAD_SIZE_C];
+    threadgroup float b_sh[HEAD_SIZE_C], r_sh[HEAD_SIZE_C];
+
+    float h_row[HEAD_SIZE_C];
+    uint h_base = (bi*H_C+hi)*HEAD_SIZE_C*HEAD_SIZE_C + dv*HEAD_SIZE_C;
+    for (uint dk=0; dk<HEAD_SIZE_C; dk++) h_row[dk] = h_in[h_base+dk];
+
+    for (uint t=0; t<T; t++) {
+        uint base = ((bi*T+t)*H_C+hi)*HEAD_SIZE_C;
+        a_sh[dv]=a[base+dv]; w_sh[dv]=w[base+dv]; k_sh[dv]=k[base+dv];
+        b_sh[dv]=b[base+dv]; r_sh[dv]=r[base+dv];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sa = 0.0f;
+        for (uint dk=0; dk<HEAD_SIZE_C; dk++) sa += h_row[dk]*a_sh[dk];
+        float v_dv = v[base+dv];
+        for (uint dk=0; dk<HEAD_SIZE_C; dk++)
+            h_row[dk] = w_sh[dk]*h_row[dk] + v_dv*k_sh[dk] + sa*b_sh[dk];
+        float y = 0.0f;
+        for (uint dk=0; dk<HEAD_SIZE_C; dk++) y += h_row[dk]*r_sh[dk];
+        out[base+dv] = y;
+
+        // Следующий шаг перезапишет *_sh, пока кто-то ещё читает текущие.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint dk=0; dk<HEAD_SIZE_C; dk++) h_out[h_base+dk] = h_row[dk];
+"""
+    kern = mx.fast.metal_kernel(
+        name=f"wkv7_infer_seq_{H}",
+        input_names=["r","w","k","v","a","b","h_in","tlen"],
+        output_names=["out","h_out"],
+        header=hdr, source=body,
+    )
+    _infer_seq_cache[H] = kern
+    return kern
+
 def wkv7_infer(r, w, k, v, a, b, h):
     B, T, H, D = r.shape
     assert D == HEAD_SIZE, f"HEAD_SIZE mismatch: got {D}, expected {HEAD_SIZE}"
     assert T >= 1, "T must be >= 1"
     inputs = [x.astype(mx.float32) for x in [r,w,k,v,a,b,h]]
-    res = _get_infer_kernel(H, T)(
+    if INFER_SEQ and T > 1:
+        kern = _get_infer_seq_kernel(H)
+        inputs.append(mx.array([T], dtype=mx.uint32))
+    else:
+        kern = _get_infer_kernel(H, T)
+    res = kern(
         inputs=inputs,
         grid=(B*H, D, 1), threadgroup=(1, D, 1),
         output_shapes=[(B,T,H,D), (B,H,D,D)],
