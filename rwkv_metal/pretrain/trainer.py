@@ -19,6 +19,7 @@ import math
 import time
 
 import mlx.core as mx
+import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map
 
@@ -54,10 +55,16 @@ def _make_step_simple(model, optimizer, cfg: PretrainConfig):
     state = [model.state, optimizer.state]
     grad_clip = cfg.grad_clip
 
+    # nn.value_and_grad -- градиент по trainable_parameters. Прежний
+    # mx.value_and_grad(loss_fn)(model, ...) разворачивал ВЕСЬ модуль и падал
+    # ("tree_flatten: should contain only arrays") на модели, где в дереве есть не
+    # массив, -- у RWKV7X070 это словарь рангов (15.11). На RWKV7 шаг побитно прежний.
+    def loss_fn(x, y):
+        return model.loss(x, y).astype(mx.float32)
+    value_and_grad = nn.value_and_grad(model, loss_fn)
+
     def _step(x, y):
-        def loss_fn(m, x, y):
-            return m.loss(x, y).astype(mx.float32)
-        loss, grads = mx.value_and_grad(loss_fn)(model, x, y)
+        loss, grads = value_and_grad(x, y)
         grads, norm = optim.clip_grad_norm(grads, max_norm=grad_clip)
         optimizer.update(model, grads)
         return loss, norm
@@ -75,12 +82,17 @@ def _make_step_accum(model, optimizer, cfg: PretrainConfig):
     grad_clip  = cfg.grad_clip
     micro_state = [model.state]
 
-    def _micro(x, y):
-        def loss_fn(m, x, y):
-            return m.loss(x, y).astype(mx.float32)
-        return mx.value_and_grad(loss_fn)(model, x, y)
+    def loss_fn(x, y):
+        return model.loss(x, y).astype(mx.float32)
+    value_and_grad = nn.value_and_grad(model, loss_fn)   # см. _make_step_simple
 
-    compiled_micro = mx.compile(_micro, inputs=micro_state)
+    def _micro(x, y):
+        return value_and_grad(x, y)
+
+    # outputs=micro_state обязателен: nn.value_and_grad на время трассировки
+    # подставляет параметры в модуль (model.update), и без захвата выходов в модели
+    # оставались бы массивы трассировки ("eval an array without a primitive")
+    compiled_micro = mx.compile(_micro, inputs=micro_state, outputs=micro_state)
 
     def _step(xs, ys):
         total_loss, total_grads = compiled_micro(xs[0], ys[0])
