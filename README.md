@@ -192,14 +192,15 @@ rwkv_metal/
 Two architectures share the same LoRA target names, so the LoRA engine works
 with either:
 
-| | `RWKV7` | `RWKV7X070` |
+| | `RWKV7X070` | `RWKV7` |
 |---|---|---|
-| Purpose | train from scratch | load official weights |
-| `ln_x` | LayerNorm | GroupNorm (per head) |
-| low-rank size | fixed 64 | derived from model width |
+| Purpose | official x070: pretraining (default) and official weights | simplified model, checkpoints trained up to 0.4.0 |
+| decay bias `w0` | yes (official curve) | no |
+| `ln_x` | GroupNorm (per head) | LayerNorm |
+| low-rank size | derived from model width | fixed 64 |
 | token-shift | zero-padded per block | zero-padded per block |
 | state API (`return_state`, `mask`) | yes | yes |
-| pair with | `init_weights()` | `load_pretrained()` |
+| pair with | `init_x070()` / `load_pretrained()` | `init_weights()` (`PretrainConfig(arch="simple")`) |
 
 > **Fixed: `RWKV7` used to leak future information.** It carried token-shift
 > *between* blocks — block `i+1` received block `i`'s **last** output as its

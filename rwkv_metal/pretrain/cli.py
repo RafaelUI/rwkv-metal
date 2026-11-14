@@ -64,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Архитектура
     arch = p.add_argument_group("Архитектура")
+    arch.add_argument("--arch", default=None, choices=["x070", "simple"],
+                      help="x070 (умолчание) -- официальная архитектура и инициализация; "
+                           "simple -- прежняя упрощённая модель (чекпоинты до 15.11)")
+    arch.add_argument("--init_seed",  type=int,   default=None)
     arch.add_argument("--n_layer",    type=int,   default=None)
     arch.add_argument("--n_embd",     type=int,   default=None)
     arch.add_argument("--vocab_size", type=int,   default=None)
@@ -135,7 +139,7 @@ def main(argv=None):
     # ── Собираем переопределения из CLI ──────────────────────────────────────
     overrides = {}
     fields = [
-        "n_layer", "n_embd", "vocab_size", "head_size",
+        "arch", "init_seed", "n_layer", "n_embd", "vocab_size", "head_size",
         "train_data", "val_data", "tokenizer", "ctx_len", "batch_size", "grad_accum",
         "max_steps", "max_tokens",
         "lr", "lr_min", "lr_schedule", "warmup_steps", "weight_decay", "grad_clip",

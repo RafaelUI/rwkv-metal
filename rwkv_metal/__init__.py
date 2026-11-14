@@ -7,8 +7,9 @@ custom Metal WKV-7 kernel (forward + backward + inference).
 Public API
 ----------
 Models:
-    RWKV7, init_weights            from-scratch training
-    RWKV7X070, load_pretrained     load official x070 World weights
+    RWKV7X070, init_x070           x070: pretraining from scratch (default) and
+    RWKV7X070, load_pretrained       loading official World weights
+    RWKV7, init_weights            simplified model (checkpoints before 15.11)
 
 WKV-7 kernel (Metal):
     wkv7, wkv7_train, wkv7_infer
@@ -45,7 +46,7 @@ Quick start (LoRA fine-tune of official weights):
 __version__ = "0.4.0"
 
 # ── Models ──────────────────────────────────────────────────────────────────
-from .model import (RWKV7, init_weights, RWKV7X070, load_pretrained, lora_ranks,
+from .model import (RWKV7, init_weights, RWKV7X070, init_x070, load_pretrained, lora_ranks,
                     load_local_rwkv7, load_local_tokenizer)
 
 # ── WKV-7 kernel ──────────────────────────────────────────────────────────────
@@ -125,6 +126,7 @@ __all__ = [
     # models
     "RWKV7",
     "init_weights",
+    "init_x070",
     "RWKV7X070",
     "load_pretrained",
     "lora_ranks",

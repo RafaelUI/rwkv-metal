@@ -4,6 +4,7 @@ This guide covers pretraining an RWKV-7 model from scratch on Apple Silicon
 (Metal / MLX) using the `rwkv_metal` framework.
 
 - [Quick start](#quick-start)
+- [Architecture](#architecture-archx070-default-or-simple)
 - [The `PretrainConfig`](#the-pretrainconfig)
 - [Presets](#presets)
 - [Data: `.bin` and `.txt`](#data-bin-and-txt)
@@ -49,6 +50,32 @@ python pretrain.py --preset 25m \
 
 ---
 
+## Architecture: `arch="x070"` (default) or `"simple"`
+
+`pretrain()` trains **`RWKV7X070`** — the official RWKV-7 x070 architecture, the
+same one `load_pretrained()` builds for BlinkDL's weights and that rwkv-quant
+and SwiftRWKV read — initialised by **`init_x070()`**, a port of the official
+initialisation (BlinkDL/RWKV-LM `RWKV-v7/train_temp/src/model.py`). It is
+bit-identical to SwiftRWKV's `X070Init` (`tests/test_x070_init.py` compares
+sha256 of every tensor), so a model started in Python and one started in Swift
+from the same seed are the same model.
+
+What the initialisation gives that the old one did not: `w0`, the per-channel
+decay bias, follows the official curve, so at step 0 channels already range
+from fast forgetting (decay ≈ 0.56) to long memory (≈ 0.9998), shifting towards
+longer memory with depth; `o_proj` and `cmix.value` are zero, so every block
+starts as the identity; LoRA `A` matrices are zero and `B` orthogonal ×0.1; the
+head is orthogonal with gain `0.5·√(V/C)`; `k_proj` is 10× narrower than
+`r/v_proj`. The step-0 loss is close to `ln(vocab)`.
+
+`arch="simple"` is the model `pretrain()` trained up to 0.4.0: `RWKV7` with
+`init_weights()` — no `w0` (every channel starts at the same decay 0.738),
+LayerNorm `ln_x` after the bonus, low-rank size fixed at 64, different `a` and
+gate formulas. Official tooling does not read it. Keep it only to continue or
+reproduce a checkpoint trained before; resuming a checkpoint of the other
+architecture is refused with a message that names the right `arch`
+(`legacy_token_shift` exists only for `"simple"`).
+
 ## The `PretrainConfig`
 
 Every training run is described by a single dataclass. All fields have sane
@@ -60,6 +87,8 @@ import rwkv_metal as rk
 
 cfg = PretrainConfig(
     # ── Architecture ──────────────────────────────────────────────
+    arch        = "x070",        # official RWKV-7 x070 (default); "simple" = pre-0.4.1 model
+    init_seed   = 0,             # seed of the x070 initialisation
     n_layer     = 18,
     n_embd      = 256,
     vocab_size  = 21248,
@@ -263,8 +292,8 @@ files and a speed bump.
 
 ```python
 # Model-level control (outside the trainer):
-model = rk.RWKV7(cfg)
-model = rk.init_weights(model)
+model = rk.RWKV7X070(cfg)
+model = rk.init_x070(model, seed=0)
 model.set_dtype("bfloat16")   # or "float32"
 ```
 
@@ -367,8 +396,8 @@ cfg = rk.PretrainConfig(n_layer=18, n_embd=256, vocab_size=21248,
                         dtype="bfloat16", max_steps=10_000)
 
 # Model
-model = rk.RWKV7(cfg)
-model = rk.init_weights(model)        # REQUIRED for from-scratch training
+model = rk.RWKV7X070(cfg)
+model = rk.init_x070(model, seed=cfg.init_seed)   # REQUIRED for from-scratch training
 model.set_dtype(cfg.dtype)
 
 # Data
@@ -398,9 +427,9 @@ for s in range(cfg.resolve_max_steps()):
     mx.eval(loss, norm)
 ```
 
-> **`init_weights` is mandatory** when training from scratch. RWKV-7 has a
-> specific initialization (LoRA-B matrices zeroed, damped `k_proj`,
-> depth-scaled `r/v_proj`); without it the first step produces `NaN`.
+> **Initialisation is mandatory** when training from scratch: `init_x070` for
+> `RWKV7X070` (`init_weights` for the old `RWKV7`). The constructor's
+> placeholder values are not a trainable starting point.
 
 See also: [`lora.md`](./lora.md) for LoRA / QLoRA fine-tuning of pretrained
 models.

@@ -130,10 +130,28 @@ def _save(model, path: str):
     model.save_weights(path)
 
 
+def _check_checkpoint_arch(model, path: str, cfg: PretrainConfig):
+    """Чекпоинт другой архитектуры -- отказ с понятной причиной, а не ошибка ключей MLX.
+
+    Имя файла у обеих архитектур одно (rwkv7_<L>l<D>d_latest.npz), а умолчание arch
+    сменилось 15.11 ("simple" -> "x070"): прежний каталог чекпоинтов с новым
+    умолчанием иначе падал бы на load_weights без объяснения."""
+    have = set(mx.load(path).keys())
+    want = {k for k, _ in tree_flatten(model.parameters())}
+    if have != want:
+        other = "simple" if cfg.arch == "x070" else "x070"
+        raise ValueError(
+            f"чекпоинт {path} не той архитектуры: arch={cfg.arch!r}, а в файле "
+            f"{len(have - want)} лишних и {len(want - have)} недостающих ключей "
+            f"(например {sorted(have ^ want)[:3]}). Если он обучен до 15.11 -- укажи "
+            f"arch={other!r}; если нужна новая модель -- другой checkpoint_dir или resume=False.")
+
+
 def _load_checkpoint(model, cfg: PretrainConfig) -> int:
     path = _ckpt_path(cfg, "latest")
     step_file = _step_path(cfg)
     if os.path.exists(path):
+        _check_checkpoint_arch(model, path, cfg)
         model.load_weights(path)
         start_step = 0
         if os.path.exists(step_file):
@@ -182,6 +200,8 @@ def pretrain(cfg: PretrainConfig):
         cfg: PretrainConfig с параметрами обучения
     """
     from ..model.rwkv7 import RWKV7, init_weights
+    from ..model.rwkv7_x070 import RWKV7X070
+    from ..model.x070_init import init_x070
 
     os.makedirs(cfg.checkpoint_dir, exist_ok=True)
     max_steps = cfg.resolve_max_steps()
@@ -205,7 +225,10 @@ def pretrain(cfg: PretrainConfig):
 
     # ── Модель ───────────────────────────────────────────────────────────────
     print("Инициализация модели...")
-    model = RWKV7(cfg, legacy_token_shift=getattr(cfg, "legacy_token_shift", False))
+    if cfg.arch == "x070":
+        model = RWKV7X070(cfg)
+    else:
+        model = RWKV7(cfg, legacy_token_shift=getattr(cfg, "legacy_token_shift", False))
     model._grad_ckpt = cfg.grad_checkpoint
 
     n_params = sum(v.size for _, v in tree_flatten(model.parameters()))
@@ -217,8 +240,12 @@ def pretrain(cfg: PretrainConfig):
         start_step = _load_checkpoint(model, cfg)
 
     if start_step == 0:
-        print("  Инициализация весов RWKV-7...")
-        model = init_weights(model)
+        if cfg.arch == "x070":
+            print(f"  Инициализация весов x070 (официальная, сид {cfg.init_seed})...")
+            model = init_x070(model, seed=cfg.init_seed)
+        else:
+            print("  Инициализация весов RWKV-7 (упрощённая модель)...")
+            model = init_weights(model)
 
     # ── dtype ────────────────────────────────────────────────────────────────
     # Разработчик выбирает precision через cfg.dtype: "bfloat16" | "float32".

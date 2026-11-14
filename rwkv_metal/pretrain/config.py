@@ -33,13 +33,22 @@ import math
 @dataclass
 class PretrainConfig:
     # ── Архитектура ───────────────────────────────────────────────────────────
+    # "x070" (умолчание с 15.11) -- официальная архитектура RWKV-7 (RWKV7X070) с
+    # официальной инициализацией (model/x070_init.py, побитно как X070Init в
+    # SwiftRWKV): w0, GroupNorm ln_x, ранги от ширины. Такую модель читают
+    # rwkv-quant, SwiftRWKV и (после переименования ключей) официальный
+    # инструментарий. "simple" -- прежняя упрощённая RWKV7 + init_weights (без w0,
+    # LayerNorm ln_x, ранг 64): только чтобы продолжить или воспроизвести
+    # чекпоинт, обученный до 15.11.
+    arch:       Literal["x070", "simple"] = "x070"
+    init_seed:  int = 0               # сид инициализации x070 (mx.random.seed)
     n_layer:    int = 12
     n_embd:     int = 768
     vocab_size: int = 21248
     head_size:  int = 64          # размер головы внимания; n_embd должно делиться на head_size
     # Прежний межблочный перенос token-shift (подглядывал в будущее — см.
     # RWKV7.body). True нужен ТОЛЬКО чтобы дообучить/воспроизвести чекпоинт,
-    # обученный до исправления.
+    # обученный до исправления; только для arch="simple".
     legacy_token_shift: bool = False
 
     @property
@@ -103,6 +112,10 @@ class PretrainConfig:
         assert self.n_embd % self.head_size == 0, (
             f"n_embd ({self.n_embd}) должно делиться на head_size ({self.head_size})"
         )
+        if self.arch not in ("x070", "simple"):
+            raise ValueError(f'arch = {self.arch!r}: допустимо "x070" или "simple"')
+        if self.legacy_token_shift and self.arch != "simple":
+            raise ValueError('legacy_token_shift бывает только у arch="simple" (чекпоинты до 15.11)')
         assert self.grad_accum >= 1
         assert self.ctx_len > 0 and self.batch_size > 0
         if self.max_steps is None and self.max_tokens is None:
@@ -123,7 +136,7 @@ class PretrainConfig:
         max_steps = self.resolve_max_steps()
         lines = [
             f"{'─'*50}",
-            f"  Модель:    {self.n_layer}L × {self.n_embd}d  (~{n_params/1e6:.1f}M параметров)",
+            f"  Модель:    {self.arch}, {self.n_layer}L × {self.n_embd}d  (~{n_params/1e6:.1f}M параметров)",
             f"  Vocab:     {self.vocab_size}  |  ctx: {self.ctx_len}",
             f"  Batch:     {self.batch_size} × grad_accum {self.grad_accum} = {eff_batch} эфф.",
             f"  Обучение:  {max_steps:,} шагов  (~{max_steps*eff_batch*self.ctx_len/1e9:.2f}B токенов)",
@@ -135,14 +148,19 @@ class PretrainConfig:
         return "\n".join(lines)
 
     def _estimate_params(self) -> int:
-        """Приблизительный подсчёт параметров модели."""
+        """Приблизительный подсчёт параметров модели (точное число печатает тренер)."""
         D, V, L = self.n_embd, self.vocab_size, self.n_layer
         emb   = V * D                          # embedding
         head  = V * D                          # lm head
+        if self.arch == "x070":
+            from ..model.rwkv7_x070 import lora_ranks
+            r = lora_ranks(D)
+        else:
+            r = {"w": 64, "a": 64, "v": 64, "g": 64}
         block = (
             4 * D * D +                        # r/k/v/o proj
-            3 * (D * 64 + 64 * D) +            # w/a/g lora (A+B)
-            D * 64 + 64 * D +                  # v lora
+            2 * D * (r["w"] + r["a"] + r["g"]) +   # w/a/g lora (A+B)
+            2 * D * r["v"] +                   # v lora
             D * (4 * D) + (4 * D) * D +        # cmix key/value
             4 * D                              # layernorms
         )

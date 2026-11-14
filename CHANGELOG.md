@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`pretrain()` trains the official x070 architecture** (`PretrainConfig.arch`,
+  default `"x070"`): `RWKV7X070` initialised by the new `init_x070()` — a port of
+  the official RWKV-7 x070 initialisation (per-channel decay bias `w0` and its
+  depth curve, token-shift curves, zero `o_proj` / `cmix.value`, LoRA `A = 0`,
+  orthogonal `B` ×0.1 and head), bit-identical to SwiftRWKV `X070Init`
+  (`tests/ref/x070_init_swift_sha256.json`). Before, `pretrain()` trained the
+  simplified `RWKV7` (no `w0`, LayerNorm `ln_x`, rank 64), which official tooling
+  does not read; it stays as `arch="simple"` for checkpoints trained up to 0.4.0.
+  Resuming a checkpoint of the other architecture is refused with the right
+  `arch` in the message. CLI: `--arch`, `--init_seed`. Gate:
+  `tests/test_x070_init.py` (16 mutation caps).
+
 ## 0.4.0
 
 ### Added

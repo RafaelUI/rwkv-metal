@@ -5,13 +5,14 @@ RWKV-7 "Goose" architectures on MLX.
 
 Two architectures, deliberately separate:
 
-    RWKV7       - from-scratch training reference (LayerNorm ln_x, hardcoded
-                  low-rank size 64, inter-block token-shift carry). Pair with
-                  init_weights() for training from scratch.
+    RWKV7       - simplified model (LayerNorm ln_x, low-rank size 64, no w0).
+                  Pair with init_weights(); kept for checkpoints trained
+                  before 15.11 (PretrainConfig(arch="simple")).
 
-    RWKV7X070   - exact x070 architecture for loading OFFICIAL weights
-                  (GroupNorm ln_x by head, low-rank ranks derived from D,
-                  zero-pad token-shift). Use with load_pretrained().
+    RWKV7X070   - exact x070 architecture: loads OFFICIAL weights
+                  (load_pretrained()) and, since 15.11, is what pretrain()
+                  trains by default, initialised by init_x070() (the official
+                  x070 initialisation, bit-identical to SwiftRWKV X070Init).
 
 Both expose the same LoRA target names (tmix.{r,k,v,o}_proj), so the LoRA engine
 works with either.
@@ -29,6 +30,7 @@ from .rwkv7 import (
     l2_norm,
 )
 from .rwkv7_x070 import RWKV7X070, lora_ranks
+from .x070_init import init_x070, x070_init_weights
 from .state import RWKVState, build_mask, gather_last
 from .initial_state import (
     InitialState, attach_state, detach_state, attached_state, prepare_state_tuning,
@@ -48,6 +50,8 @@ __all__ = [
     # official weights
     "RWKV7X070",
     "lora_ranks",
+    "init_x070",
+    "x070_init_weights",
     # рекуррентное состояние (реранкер, кэш документов, инференс)
     "RWKVState",
     "build_mask",
