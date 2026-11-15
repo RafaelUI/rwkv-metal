@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
+
+### Security
+
+- **`load_pretrained(.pth)` no longer runs code from the file.** The own pickle
+  reader imported any name the file asked for; it now accepts only the names a
+  tensor checkpoint needs (allow-list, no import) and refuses the rest. 399
+  tensors of the 0.1B World checkpoint read bit-identical to `torch.load`.
+  Gate: `tests/test_pth_unpickler.py`.
+- **World vocabulary is parsed with `ast.literal_eval`**, not `eval`: a
+  vocabulary line with a call is refused instead of executed. The table of
+  65 529 tokens is byte-identical. Gate: `tests/test_world_vocab_parse.py`.
+
+### Fixed
+
+- **`pretrain()` steps on `RWKV7X070`**: the training step took
+  `mx.value_and_grad` over the whole module and failed on the first step for
+  a model with a non-array field (the x070 rank table); it now uses
+  `nn.value_and_grad`. Steps on `RWKV7` are bit-identical (loss, norm and all
+  parameters after 3 steps, `grad_accum` 1 and 2).
+- `.pth` reader: a rank-0 tensor is read with shape `()`, not `(1,)`.
+- `rwkv_metal.__version__` matches `pyproject.toml` and this file
+  (`tests/test_version.py`).
+- The backward-kernel gate runs as a script and `pytest tests/` no longer fails
+  on collection.
+
+### Added
+
+- **WKV inference kernel with the length as an input** (opt-in:
+  `WKV_INFER_SEQ=1` / `wkv7.INFER_SEQ = True`): one kernel per head count
+  instead of one per prompt length, bit-identical output; saves ~50 ms of
+  shader compilation on each new length, costs about 1 % of the kernel at
+  T ~ 512. Off by default. Gate: `tests/test_wkv7_infer_seq.py`.
 
 ### Changed
 
