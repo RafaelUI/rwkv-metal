@@ -103,6 +103,10 @@ def build_parser() -> argparse.ArgumentParser:
     hw.add_argument("--dtype", default=None, choices=["bfloat16", "float32"])
     hw.add_argument("--grad_checkpoint", action="store_true", default=None,
                     help="Gradient checkpointing (меньше RAM, медленнее)")
+    hw.add_argument("--loss_chunk_tokens", type=int, default=None,
+                    help="Голова и лосс кусками по N позиций (имеет смысл с --cache_limit_gb)")
+    hw.add_argument("--cache_limit_gb", type=float, default=None,
+                    help="mx.set_cache_limit на прогон (кэш MLX входит в footprint)")
 
     # Чекпоинты
     ckpt = p.add_argument_group("Чекпоинты")
@@ -143,7 +147,7 @@ def main(argv=None):
         "train_data", "val_data", "tokenizer", "ctx_len", "batch_size", "grad_accum",
         "max_steps", "max_tokens",
         "lr", "lr_min", "lr_schedule", "warmup_steps", "weight_decay", "grad_clip",
-        "dtype", "checkpoint_dir", "save_every", "eval_every", "eval_batches", "log_every",
+        "dtype", "loss_chunk_tokens", "cache_limit_gb", "checkpoint_dir", "save_every", "eval_every", "eval_batches", "log_every",
         "wandb_project", "wandb_run",
     ]
     for f in fields:

@@ -468,7 +468,7 @@ In order of impact for large-model LoRA on 16 GB:
 | Lever | How | Effect |
 |---|---|---|
 | QLoRA 4-bit base | `quantize_base_model(m, 4)` + `add_lora(quantize_base=4)` | base ~4× smaller (active ~0.9 GB on 1.5B) |
-| Gradient checkpoint | `LoRAConfig(grad_checkpoint=True)` | ~2.5–2.9× less peak, often faster |
+| Gradient checkpoint | `LoRAConfig(grad_checkpoint=True)` | ~2.5–2.9× less peak, often faster; needs MLX ≥ 0.32.5 for its full effect |
 | Fewer trainable layers | `add_lora(layers=range(12, 24))` | smaller backward, big speedup |
 | Cache limit | `LoRAConfig(cache_limit_gb=1.5)` | stops swap under free RAM |
 | Effective batch | `LoRAConfig(grad_accum=N)` | large batch without large activations |
@@ -476,9 +476,25 @@ In order of impact for large-model LoRA on 16 GB:
 | Block inputs with a stride | `lora.sequential.value_and_grad(..., trace_stride=2)` | under the block-by-block backward keeps every 2nd block input and recomputes the rest; bit-identical gradient, up to one more forward |
 
 The remaining "floor" (forward + the cross-entropy over a 65536 vocab) does not
-depend on the backward pass. Lowering it further would require a Metal-kernel
-cross-entropy — see the note in the repo README; it's an open item, not needed
-to fit 1.5B in 16 GB.
+depend on the backward pass. Since MLX 0.32 `nn.losses.cross_entropy` runs a
+fused Metal kernel (`mx.fast.cross_entropy`) on the GPU, so the softmax no
+longer adds its own `[N, V]` copies; the logits themselves are still
+materialized — see the note in the repo README.
+
+**Gradient checkpoint vs block-by-block backward on MLX 0.32.5.** MLX 0.32.5
+fixed the scheduling of `mx.checkpoint` recomputation (ml-explore/mlx #4907),
+which was the reason the block-by-block backward exists. Measured again on the
+World 0.1B, LoRA rank 16 on all layers, batch 1, `cache_limit_gb=1.5`, peak
+footprint from `/usr/bin/time -l` (`experiments/bench_lora_ckpt_vs_seq.py`):
+
+| T | `grad_checkpoint`, 0.31.2 | `grad_checkpoint`, 0.32.5 | block-by-block, 0.31.2 | block-by-block, 0.32.5 |
+|---|---|---|---|---|
+| 1024 | 2.69 GB, 797 ms | 2.30 GB, 740 ms | 1.91 GB, 777 ms | **1.78 GB**, 735 ms |
+| 2048 | 3.88 GB, 1576 ms | 3.24 GB, 1478 ms | 2.37 GB, 1551 ms | **2.23 GB**, 1470 ms |
+
+Checkpointing got cheaper (+0.94 GB per 1024 tokens instead of +1.19 GB), but
+the block-by-block backward still grows by only +0.45 GB per 1024 tokens at the
+same speed, so it stays the default. Losses are identical across all four.
 
 ---
 

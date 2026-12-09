@@ -29,7 +29,9 @@ fast and fits in unified memory.
 
 ## Install
 
-Requires macOS on Apple Silicon and Python 3.10+.
+Requires macOS on Apple Silicon, Python 3.10+ and MLX 0.32.5+ (gradient
+checkpointing relies on a scheduling fix in that release; see
+[docs/pretraining.md](docs/pretraining.md#memory-what-actually-uses-ram)).
 
 ```bash
 pip install rwkv-metal
@@ -244,12 +246,14 @@ Three entry points, all sharing the same kernels:
 A few things are deliberately **not** implemented yet — good entry points for
 the community:
 
-- **Metal-kernel cross-entropy.** The loss over a large vocabulary (World =
-  65536) materializes a `[B·T, vocab]` logits tensor, which sets a memory
-  "floor" for big models / long contexts. Chunking it in Python does *not*
-  help — measured worse than dense, because the autograd graph keeps every
-  chunk alive and the Python loop reintroduces the dispatch overhead the WKV
-  kernel was built to remove. The right fix is a **single Metal kernel** that
+- **Head + cross-entropy in one Metal kernel.** The loss over a large vocabulary
+  (World = 65536) materializes a `[B·T, vocab]` logits tensor, which sets a memory
+  "floor" for big models / long contexts. Since MLX 0.32 the softmax part is a
+  fused kernel (`mx.fast.cross_entropy`, used by `nn.losses.cross_entropy`), but
+  the logits are still materialized. Chunking in Python with a checkpoint per
+  piece (`PretrainConfig.loss_chunk_tokens`) now works on MLX 0.32.5, but only
+  pays off together with a cache limit (see docs/pretraining.md). The full fix
+  is a **single Metal kernel** that
   streams over the vocab on-GPU (online softmax for the forward, softmax-form
   gradients for the backward), in the same spirit as the WKV kernel. This would
   lower the floor for 2.9B+ models. **If you want to benchmark or implement

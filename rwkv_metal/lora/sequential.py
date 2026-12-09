@@ -19,6 +19,13 @@
 
 Цена по времени та же, что у блочного чекпоинта: каждый блок считается
 дважды. Порт SwiftRWKV/Sources/RWKVGen/Training/SequentialBackward.swift.
+
+MLX 0.32.5 исправил порядок пересчёта `mx.checkpoint` (ml-explore/mlx #4907):
+пересчёт теперь ждёт котангенты. Перемерено на World 0.1B, LoRA r16 на всех
+слоях, батч 1, кэш 1.5e9, footprint по `time -l`: блочный чекпоинт растёт на
++0.94 ГБ на 1024 токена (было +1.19), этот путь -- на +0.45 ГБ при той же
+скорости; T=2048: 3.24 против 2.23 ГБ. Путь по блокам остаётся по умолчанию
+(experiments/bench_lora_ckpt_vs_seq.py).
 """
 from typing import Optional
 

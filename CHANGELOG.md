@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.2
+
+### Changed
+
+- **Requires MLX 0.32.5** (`mlx>=0.32.5`, was `>=0.31`). 0.32.5 fixed the
+  scheduling of `mx.checkpoint` recomputation (ml-explore/mlx #4907): before
+  it, recomputed activations of several blocks could be alive at once. Same
+  model and steps, peak footprint from `/usr/bin/time -l`, M4 16 GB, bf16,
+  vocab 16384, 8192 tokens per step, `grad_checkpoint=True`: 12×256
+  4.7 → 3.1 GB, 18×384 7.0 → 3.7 GB, losses identical; steps 2–10% faster.
+  LoRA on World 0.1B with `grad_checkpoint`: T 2048 3.88 → 3.24 GB; the
+  block-by-block backward (2.23 GB) stays the default. All gates give the same
+  result on 0.31.2 and 0.32.5 (`experiments/run_gates.py`).
+- Since MLX 0.32 `nn.losses.cross_entropy` runs the fused Metal kernel
+  `mx.fast.cross_entropy` on the GPU: the per-position loss is accumulated in
+  fp32 and the softmax no longer adds `[N, V]` copies. Numbers move in the
+  last digits only.
+- `docs/pretraining.md`: memory section rewritten with measured numbers
+  (activations scale with `batch_size × ctx_len`, not `ctx_len` alone; the
+  MLX buffer cache is part of the footprint).
+
+### Added
+
+- **`PretrainConfig.loss_chunk_tokens`** (off by default): head and loss in
+  pieces of N positions, each an `nn.utils.checkpoint` over the head, so only
+  the head input stays alive between forward and backward. Gradients match the
+  unchunked path to fp32 rounding (max |Δg| 1.9e-5 at max |g| 31). Pays off only
+  with a cache limit: 12×256, `cache_limit_gb=0`, 2.4 → 2.05 GB.
+- **`PretrainConfig.cache_limit_gb`** (default `None` = unchanged):
+  `mx.set_cache_limit` for a pretraining run. 12×256 with checkpointing:
+  3.1 → 2.4 GB at `0`, about 10% slower.
+- `experiments/bench_mlx_upgrade.py` (+ `.sh` wrapper with `time -l`),
+  `experiments/bench_lora_ckpt_vs_seq.py`, `experiments/run_gates.py`.
+
 ## 0.4.1
 
 ### Security

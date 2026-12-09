@@ -119,7 +119,9 @@ cfg = PretrainConfig(
 
     # ── Hardware ──────────────────────────────────────────────────
     dtype           = "bfloat16",          # bfloat16 | float32
-    grad_checkpoint = False,               # trade ~15% speed for ~2.5x less RAM
+    grad_checkpoint = False,               # ~2-3.5x less RAM for ~15-20% speed (MLX >= 0.32.5)
+    loss_chunk_tokens = None,              # head + loss in checkpointed pieces (see Memory)
+    cache_limit_gb  = None,                # mx.set_cache_limit; None = MLX default
 
     # ── Checkpoints & logging ─────────────────────────────────────
     checkpoint_dir  = "checkpoints",
@@ -161,6 +163,8 @@ rk.pretrain(cfg)
 | `grad_clip` | float | 1.0 | Global gradient-norm clip. |
 | `dtype` | str | `bfloat16` | Weight/optimizer precision: `bfloat16` \| `float32`. See below. |
 | `grad_checkpoint` | bool | False | Recompute activations in backward to save RAM. |
+| `loss_chunk_tokens` | int \| None | None | Compute head + loss in pieces of N positions, each a checkpoint (logits recomputed in backward). Pays off only together with `cache_limit_gb`. |
+| `cache_limit_gb` | float \| None | None | `mx.set_cache_limit` for the run. The MLX buffer cache counts toward the process footprint. |
 | `checkpoint_dir` | str | `checkpoints` | Where checkpoints are written. |
 | `resume` | bool | True | Auto-resume from the latest checkpoint if present. |
 | `save_every` | int | 500 | Save the `latest` checkpoint every N steps. |
@@ -304,23 +308,52 @@ model.set_dtype("bfloat16")   # or "float32"
 Peak memory during training is roughly:
 
 ```
-weights + AdamW state (2 buffers)  +  activations
+weights + AdamW state (2 buffers)  +  activations  +  MLX buffer cache
 ```
 
-For small models, **activations dominate** (~95% of peak). That means:
+For small models, **activations dominate**, and they scale with the number of
+tokens in the micro-batch (`batch_size × ctx_len`), not with `ctx_len` alone:
+`ctx 512 × batch 16` and `ctx 2048 × batch 4` peak at the same footprint.
 
-1. **`grad_checkpoint=True`** is the strongest memory lever — it recomputes
-   activations in the backward pass for ~2.5× lower RAM at ~15% slower speed.
-   Use it when you hit OOM.
-2. **`bfloat16`** mainly shrinks weights + optimizer state (the smaller share),
+Measured on an M4 / 16 GB (fanless), bf16, vocab 16384, 8192 tokens per step,
+peak footprint from `/usr/bin/time -l` (not MLX's own counters, which miss the
+allocator cache), `experiments/bench_mlx_upgrade.py`:
+
+| Model (layers × width) | `grad_checkpoint` | MLX 0.31.2 | MLX 0.32.5 |
+|---|---|---|---|
+| 12 × 256 | off | 7.5 GB, 8.3k tok/s | 7.0 GB, 9.0k tok/s |
+| 12 × 256 | on | 4.7 GB, 7.0k tok/s | **3.1 GB**, 7.7k tok/s |
+| 18 × 384 | off | 13.1 GB, 3.5k tok/s | 12.8 GB, 3.8k tok/s |
+| 18 × 384 | on | 7.0 GB, 3.0k tok/s | **3.7 GB**, 3.1k tok/s |
+| 18 × 448 | on | — | 4.0 GB, 2.5k tok/s |
+
+Speed numbers on a fanless machine carry a few percent of thermal noise.
+Width costs memory, depth costs speed.
+
+1. **`grad_checkpoint=True`** is the strongest memory lever. **Use MLX ≥ 0.32.5**:
+   0.32.5 fixed the scheduling of `mx.checkpoint` recomputation (ml-explore/mlx
+   #4907) — before it, recomputed activations of several blocks could be alive
+   at once. Same models, same steps: 4.7 → 3.1 GB and 7.0 → 3.7 GB, with
+   identical losses.
+2. **`cache_limit_gb`** caps the MLX buffer cache, which is part of the footprint
+   the OS sees. 12 × 256 with checkpointing: 3.1 GB (no limit) → 2.4 GB at
+   `cache_limit_gb=0`, about 10% slower; 18 × 384: 3.7 → 3.15 GB at `0.5`.
+3. **`loss_chunk_tokens`** splits the head and loss into checkpointed pieces, so
+   between forward and backward only the head input `[B·T, D]` stays alive. It
+   helps **only with a cache limit**: 12 × 256, `cache_limit_gb=0`: 2.4 → 2.05 GB
+   (`loss_chunk_tokens=2048`); 18 × 384, `0.5`: 3.15 → 2.9 GB. Without a limit
+   the cache keeps the freed pieces and the footprint grows (3.1 → 3.7 GB).
+   Gradients match the unchunked path to fp32 rounding.
+4. **`bfloat16`** mainly shrinks weights + optimizer state (the smaller share),
    but becomes essential at scale.
-3. **`grad_accum`** lets you keep a large *effective* batch with a small
+5. **`grad_accum`** lets you keep a large *effective* batch with a small
    *micro*-batch (`batch_size`), capping activation memory.
 
 > Rule of thumb on M-series 16 GB: keep `batch_size` modest and grow the
 > effective batch through `grad_accum`. Throughput is mostly flat across batch
 > size (the GPU is already saturated by the `B*T` dimension), so batch is a
-> *quality* lever, not a *speed* lever.
+> *quality* lever, not a *speed* lever. Swap makes any speed number meaningless:
+> check `sysctl vm.swapusage` before trusting a benchmark.
 
 ---
 
@@ -375,6 +408,8 @@ Key flags that differ from field names:
 |---|---|
 | `--no_resume` | Sets `resume=False`. |
 | `--grad_checkpoint` | Sets `grad_checkpoint=True`. |
+| `--loss_chunk_tokens N` | Sets `loss_chunk_tokens`. |
+| `--cache_limit_gb X` | Sets `cache_limit_gb`. |
 | `--save_best_only` | Sets `save_best_only=True`. |
 | `--wandb` | Sets `wandb=True`. |
 | `--tokenize` | Switches to tokenization mode (needs `--input/--tokenizer/--output`). |
