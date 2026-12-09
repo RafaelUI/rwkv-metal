@@ -21,11 +21,19 @@ p.add_argument("--ctx", type=int, default=512)
 p.add_argument("--batch", type=int, default=16)
 p.add_argument("--ckpt", type=int, default=0)
 p.add_argument("--mode", choices=["sync", "async"], default="sync")
+p.add_argument("--math_mode", default="", help="safe|relaxed|fast для mx.fast.metal_kernel (только 0.32+)")
 p.add_argument("--cache_gb", type=float, default=-1)
 p.add_argument("--loss_chunk", type=int, default=0)
 p.add_argument("--steps", type=int, default=30)
 p.add_argument("--warmup", type=int, default=3)
 a = p.parse_args()
+if a.math_mode:
+    _orig_mk = mx.fast.metal_kernel
+    def _mk(*args, **kw):
+        kw["name"] = kw["name"] + "_" + a.math_mode
+        kw["compile_options"] = {"math_mode": a.math_mode}
+        return _orig_mk(*args, **kw)
+    mx.fast.metal_kernel = _mk
 if a.cache_gb >= 0:
     mx.set_cache_limit(int(a.cache_gb * 2**30))
 
@@ -77,5 +85,5 @@ losses = run(a.steps, a.warmup)
 dt = time.perf_counter() - t0
 tok = a.steps * a.batch * a.ctx
 print(f"RESULT mlx={mx.__version__} L={a.layers} D={a.dim} T={a.ctx} B={a.batch} ckpt={a.ckpt} "
-      f"mode={a.mode} lchunk={a.loss_chunk} cache_gb={a.cache_gb} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
+      f"mode={a.mode} lchunk={a.loss_chunk} cache_gb={a.cache_gb} math={a.math_mode or "default"} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
       f"loss_first={losses[0]:.4f} loss_last={losses[-1]:.4f}")
