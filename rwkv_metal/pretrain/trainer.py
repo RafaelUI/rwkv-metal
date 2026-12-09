@@ -230,6 +230,9 @@ def pretrain(cfg: PretrainConfig):
     else:
         model = RWKV7(cfg, legacy_token_shift=getattr(cfg, "legacy_token_shift", False))
     model._grad_ckpt = cfg.grad_checkpoint
+    model._loss_chunk = getattr(cfg, "loss_chunk_tokens", None)
+    if getattr(cfg, "cache_limit_gb", None) is not None:
+        mx.set_cache_limit(int(cfg.cache_limit_gb * 2**30))
 
     n_params = sum(v.size for _, v in tree_flatten(model.parameters()))
     print(f"  Параметры: {n_params/1e6:.1f}M")

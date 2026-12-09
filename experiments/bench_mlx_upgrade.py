@@ -21,9 +21,13 @@ p.add_argument("--ctx", type=int, default=512)
 p.add_argument("--batch", type=int, default=16)
 p.add_argument("--ckpt", type=int, default=0)
 p.add_argument("--mode", choices=["sync", "async"], default="sync")
+p.add_argument("--cache_gb", type=float, default=-1)
+p.add_argument("--loss_chunk", type=int, default=0)
 p.add_argument("--steps", type=int, default=30)
 p.add_argument("--warmup", type=int, default=3)
 a = p.parse_args()
+if a.cache_gb >= 0:
+    mx.set_cache_limit(int(a.cache_gb * 2**30))
 
 cfg = PretrainConfig(n_layer=a.layers, n_embd=a.dim, vocab_size=a.vocab, head_size=64,
                      ctx_len=a.ctx, batch_size=a.batch, grad_checkpoint=bool(a.ckpt),
@@ -31,6 +35,7 @@ cfg = PretrainConfig(n_layer=a.layers, n_embd=a.dim, vocab_size=a.vocab, head_si
 mx.random.seed(0)
 model = RWKV7X070(cfg)
 model._grad_ckpt = cfg.grad_checkpoint
+model._loss_chunk = a.loss_chunk or None
 model = init_x070(model, seed=0)
 model.set_dtype(cfg.dtype)
 opt = optim.AdamW(learning_rate=1e-3, betas=(cfg.beta1, cfg.beta2), eps=cfg.adam_eps,
@@ -72,5 +77,5 @@ losses = run(a.steps, a.warmup)
 dt = time.perf_counter() - t0
 tok = a.steps * a.batch * a.ctx
 print(f"RESULT mlx={mx.__version__} L={a.layers} D={a.dim} T={a.ctx} B={a.batch} ckpt={a.ckpt} "
-      f"mode={a.mode} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
+      f"mode={a.mode} lchunk={a.loss_chunk} cache_gb={a.cache_gb} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
       f"loss_first={losses[0]:.4f} loss_last={losses[-1]:.4f}")

@@ -386,8 +386,44 @@ class RWKV7X070(nn.Module):
         return dense(self.head, self.body(idx))
 
     def loss(self, idx, targets):
+        chunk = getattr(self, "_loss_chunk", None)
+        if chunk:
+            return self._loss_chunked(idx, targets, int(chunk))
         logits = self(idx)
         B, T, V = logits.shape
         return nn.losses.cross_entropy(
             logits.reshape(B * T, V), targets.reshape(B * T)
         ).mean()
+
+    def _loss_chunked(self, idx, targets, chunk: int):
+        """Голова и лосс кусками по `chunk` позиций, каждый кусок -- checkpoint.
+
+        Между прямым и обратным проходом живёт только вход головы [B*T, D];
+        логиты [chunk, V] пересчитываются в обратном проходе по одному куску.
+        Цена -- второй матмул головы. Экономия памяти держится на порядке
+        пересчёта checkpoint, исправленном в MLX 0.32.5 (#4907): на 0.31.x
+        пересчёты всех кусков могут оказаться живыми сразу.
+        Лосс каждой позиции -- fp32 (mx.fast.cross_entropy), сумма -- fp32;
+        от пути без кусков отличается только порядком сложения.
+        """
+        h = self.body(idx)
+        B, T, D = h.shape
+        N = B * T
+        h = h.reshape(N, D)
+        t = targets.reshape(N)
+        fast_ce = getattr(mx.fast, "cross_entropy", None)
+
+        def piece(hc, tc):
+            logits = dense(self.head, hc)
+            if fast_ce is not None:
+                return fast_ce(logits, tc).sum()
+            return nn.losses.cross_entropy(logits, tc).astype(mx.float32).sum()
+
+        total = mx.array(0.0, dtype=mx.float32)
+        for s in range(0, N, chunk):
+            # цели -- через замыкание, не аргументом: checkpoint берёт vjp по всем
+            # аргументам, а fast.cross_entropy не дифференцируется по целям
+            tc = t[s:s + chunk]
+            f = _nn_checkpoint(self.head, lambda hc, tc=tc: piece(hc, tc))
+            total = total + f(h[s:s + chunk])
+        return total / N

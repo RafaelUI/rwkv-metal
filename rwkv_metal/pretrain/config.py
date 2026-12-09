@@ -90,6 +90,8 @@ class PretrainConfig:
     # ── Железо ────────────────────────────────────────────────────────────────
     dtype:           Literal["bfloat16", "float32"] = "bfloat16"
     grad_checkpoint: bool = False     # экономит память (~2.5× меньше) за счёт ~15% скорости
+    loss_chunk_tokens: Optional[int] = None  # голова+лосс кусками по N позиций (checkpoint); None -- целиком
+    cache_limit_gb: Optional[float] = None   # mx.set_cache_limit; None -- по умолчанию MLX (кэш входит в footprint)
 
     # ── Чекпоинты ─────────────────────────────────────────────────────────────
     checkpoint_dir: str  = "checkpoints"
