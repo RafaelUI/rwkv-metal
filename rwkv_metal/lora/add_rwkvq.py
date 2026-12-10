@@ -255,7 +255,8 @@ def load_rwkvq_model(rwkvq_path, rank: int = 16, alpha: float = 32.0,
     from ..model.convert import load_pretrained_rwkvq
     from rwkv_quant.formats import codec
 
-    manifest, _ = codec.open_rwkvq(os.path.expanduser(rwkvq_path))
+    rwkvq_path = os.path.expanduser(rwkvq_path)   # "~/..." доходил до загрузчика как есть
+    manifest, _ = codec.open_rwkvq(rwkvq_path)
     skip_keys, _ = _skip_keys_for(manifest["n_layer"], tmix_targets,
                                   quantize_cmix, quantize_head, layers)
 
