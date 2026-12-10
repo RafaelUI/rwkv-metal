@@ -23,6 +23,14 @@ from mlx.nn.utils import checkpoint as _nn_checkpoint
 from ..kernel.wkv7 import wkv7, wkv7_step
 from .state import RWKVState, gather_last
 
+# ЭКСПЕРИМЕНТ (10.12), по умолчанию выключен: подавать затухание w в ядро WKV в
+# fp32, не округляя к типу модели. w = exp(-0.6065*sigmoid(.)) лежит в [0.545, 1];
+# у bf16 шаг около 1 -- 2^-9, у fp16 -- 2^-11, так что медленные каналы
+# (1 - w < ~1e-3 / 2.4e-4) округляются ровно в 1.0 и перестают забывать.
+# Официальное ядро (и rwkv_lightning_cuda) считает w из сырого значения внутри
+# ядра в fp32. Ядра rwkv-metal всё равно приводят входы к fp32.
+W_FP32 = False
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # ЭКСПЕРИМЕНТ (03.08), по умолчанию ВЫКЛЮЧЕН: приводить выход WKV обратно к
@@ -178,7 +186,8 @@ class RWKV_Tmix_x070(nn.Module):
 
         # decay: exp(-exp(-0.5) * sigmoid(w0 + B(tanh(A(xw)))))
         w = self.w_lora_B(mx.tanh(self.w_lora_A(xw)))
-        w = mx.exp(-0.606531 * mx.sigmoid(w.astype(mx.float32))).astype(x.dtype)
+        w = mx.exp(-0.606531 * mx.sigmoid(w.astype(mx.float32)))
+        w = w if W_FP32 else w.astype(x.dtype)
         w = w.reshape(B, T, H, S)
 
         kk = l2_norm(k * self.k_k)
