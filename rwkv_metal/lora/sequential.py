@@ -237,38 +237,9 @@ def loss_piece_positions(loss_chunk: Optional[int], batch: int, length: int) -> 
     return max(1, loss_chunk // max(1, batch))
 
 
-def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 256,
-                   trace_stride: int = 1, weights: Optional[mx.array] = None,
-                   mask: Optional[mx.array] = None, doc_start: Optional[mx.array] = None):
-    """(лосс, дерево градиентов) -- как `nn.value_and_grad(model, loss)(model, x, y)`
-    для `model.loss`, обратным проходом по блокам. `loss_chunk` -- позиций
-    головы на весь батч за раз (`loss_piece_positions`); `trace_stride` -- запись
-    входов блоков с шагом (`forward_trace`).
-
-    weights [B, T] -- вес лосса на токен (как `RWKV7X070.loss`): лосс --
-    sum(w * ce) / sum(w). mask / doc_start -- упаковка документов (`body`).
-    Без них путь побитно прежний."""
-    global CALLS
-    CALLS += 1
-    blocks = model.blocks
-    L = len(blocks)
-    B, T = x.shape
-
-    # обучаемые параметры по блокам: плоские имена и значения
-    keys = [[k for k, _ in tree_flatten(b.trainable_parameters())] for b in blocks]
-    with_params = [l for l in range(L) if keys[l]]
-    assert with_params, "нет обучаемых параметров в блоках"
-    first = with_params[0]
-
-    # ── 1. прямой проход без градиента: входы обучаемых блоков ──
-    block_kw = {}
-    if mask is not None:
-        block_kw["mask"] = mask
-    if doc_start is not None:
-        block_kw["doc_start"] = doc_start
-    h, block_input, v_first = forward_trace(model, x, first, trace_stride, block_kw)
-
-    # ── 2. ln_out, голова и лосс: по кускам ──
+def _head_backward(model, h, y, loss_chunk, weights):
+    """ln_out, голова и лосс по кускам позиций: (лосс, котангент на выходе последнего блока)."""
+    B, T = y.shape
     hn = model.ln_out(h)
     mx.eval(hn)
     if weights is None:
@@ -306,7 +277,191 @@ def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 
     _ws.release_head(model)
     del pieces, hn
 
+    return loss, dx
+
+
+def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 256,
+                   trace_stride: int = 1, weights: Optional[mx.array] = None,
+                   mask: Optional[mx.array] = None, doc_start: Optional[mx.array] = None):
+    """(лосс, дерево градиентов) -- как `nn.value_and_grad(model, loss)(model, x, y)`
+    для `model.loss`, обратным проходом по блокам. `loss_chunk` -- позиций
+    головы на весь батч за раз (`loss_piece_positions`); `trace_stride` -- запись
+    входов блоков с шагом (`forward_trace`).
+
+    weights [B, T] -- вес лосса на токен (как `RWKV7X070.loss`): лосс --
+    sum(w * ce) / sum(w). mask / doc_start -- упаковка документов (`body`).
+    Без них путь побитно прежний."""
+    global CALLS
+    CALLS += 1
+    blocks = model.blocks
+    L = len(blocks)
+    B, T = x.shape
+
+    # обучаемые параметры по блокам: плоские имена и значения
+    keys = [[k for k, _ in tree_flatten(b.trainable_parameters())] for b in blocks]
+    with_params = [l for l in range(L) if keys[l]]
+    assert with_params, "нет обучаемых параметров в блоках"
+    first = with_params[0]
+
+    # ── 1. прямой проход без градиента: входы обучаемых блоков ──
+    block_kw = {}
+    if mask is not None:
+        block_kw["mask"] = mask
+    if doc_start is not None:
+        block_kw["doc_start"] = doc_start
+    h, block_input, v_first = forward_trace(model, x, first, trace_stride, block_kw)
+
+    # ── 2. ln_out, голова и лосс: по кускам ──
+    loss, dx = _head_backward(model, h, y, loss_chunk, weights)
+
     # ── 3. блоки сверху вниз ──
     grads = {}
     backward_blocks(model, block_input, v_first, dx, grads, first, block_kw=block_kw)
+    return loss, tree_unflatten(list(grads.items()))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Куски по T с передачей состояния (12.12)
+#
+# Путь выше держит на обратном проходе активации ОДНОГО блока, но на всю длину T:
+# у 1.5B QLoRA пик растёт с T (3.9 ГБ при T512, 4.2 ГБ при T2048 и дальше). Здесь
+# каждый блок проходит T кусками по `t_chunk`: прямой проход запоминает вход блока
+# (вся длина) и состояние на входе каждого куска -- WKV [B, H, S, S] (fp32) и оба
+# сдвига [B, 1, D]; обратный проход идёт по блокам сверху вниз, а внутри блока --
+# по кускам справа налево, и котангент по состоянию на входе куска c становится
+# котангентом по состоянию на выходе куска c - 1. Живут активации одного куска
+# одного блока. Математика та же (цепное правило через состояние); ядро WKV --
+# путь с состоянием (`wkv7_train_with_state`, оно отдаёт d_h_in).
+# Цена -- тот же двойной счёт блока, что и у пути выше, плюс состояния кусков.
+# Идея -- rwkv_lightning_cuda (`--ctx 16384 --chunk 8192`).
+# ─────────────────────────────────────────────────────────────────────────────
+
+def value_and_grad_tchunk(model, x: mx.array, y: mx.array, t_chunk: int,
+                          loss_chunk: Optional[int] = 256,
+                          weights: Optional[mx.array] = None, carry: bool = True):
+    """(лосс, градиенты) как у `value_and_grad`, но каждый блок -- кусками по T.
+
+    carry=False -- отрицательный контроль для гейта: куски не передают состояние
+    (каждый стартует с нулей / state0), то есть это ДРУГАЯ модель."""
+    assert t_chunk > 0
+    assert not _ws.streaming(model), "куски по T с подкачкой весов не поддержаны"
+    assert not stem_keys(model), "куски по T: основание (emb/ln0) не обучается"
+    blocks = model.blocks
+    L = len(blocks)
+    B, T = x.shape
+    keys = layer_keys(model)
+    first = first_layer(model)
+    assert first is not None, "нет обучаемых параметров в блоках"
+    bounds = [(s, min(s + t_chunk, T)) for s in range(0, T, t_chunk)]
+    NC = len(bounds)
+
+    # ── 1. прямой проход: входы блоков и состояния на входе кусков ──
+    h = model.ln0(model.emb(x))
+    mx.eval(h)
+    block_input, states_in = {}, {}
+    v_first = None
+    for l, blk in enumerate(blocks):
+        if l >= first:
+            block_input[l] = h
+        outs, vs, st = [], [], None
+        for c, (s, e) in enumerate(bounds):
+            if l >= first:
+                states_in[(l, c)] = st
+            hi, ts, cs = st if st is not None else (None, None, None)
+            vf = None if l == 0 else v_first[:, s:e]
+            xo, vo, ho, tso, cso = blk(h[:, s:e], vf, h_in=hi, tmix_prev=ts, cmix_prev=cs,
+                                       return_state=True)
+            mx.eval(xo, vo, ho, tso, cso)
+            outs.append(xo)
+            vs.append(vo)
+            st = (ho, tso, cso) if carry else None
+        h = mx.concatenate(outs, axis=1) if NC > 1 else outs[0]
+        if l == 0:
+            v_first = mx.concatenate(vs, axis=1) if NC > 1 else vs[0]
+        mx.eval(h, v_first)
+        del outs, vs
+
+    # ── 2. голова и лосс ──
+    loss, dx = _head_backward(model, h, y, loss_chunk, weights)
+    del h
+
+    # ── 3. блоки сверху вниз, внутри блока -- куски справа налево ──
+    grads = {}
+    dv_total = None                     # котангент по v_first, копится со слоёв l > 0
+    for l in range(L - 1, first - 1, -1):
+        blk = blocks[l]
+        ks = keys[l]
+        current = dict(tree_flatten(blk.trainable_parameters()))
+        values = [current[k] for k in ks]
+        xin = block_input[l]
+        has_v = l > 0
+        need_input = l > first
+        dx_chunks, dv_chunks = [None] * NC, [None] * NC
+        dstate = None
+        pg = None                       # градиенты параметров блока, сумма по кускам
+        for c in range(NC - 1, -1, -1):
+            s, e = bounds[c]
+            st = states_in[(l, c)]
+            primals = []
+            if need_input:
+                primals.append(xin[:, s:e])
+                if has_v:
+                    primals.append(v_first[:, s:e])
+            n_data = len(primals)
+            n_state = 3 if st is not None else 0
+            if n_state:
+                primals += list(st)
+            primals += values
+
+            def f(*ins, s=s, e=e, n_data=n_data, n_state=n_state):
+                if ks:
+                    blk.update(tree_unflatten(list(zip(ks, ins[n_data + n_state:]))))
+                xi = ins[0] if need_input else xin[:, s:e]
+                vi = (ins[1] if need_input else v_first[:, s:e]) if has_v else None
+                hi, tsi, csi = ins[n_data:n_data + 3] if n_state else (None, None, None)
+                xo, vo, ho, tso, cso = blk(xi, vi, h_in=hi, tmix_prev=tsi, cmix_prev=csi,
+                                           return_state=True)
+                outs = [xo]
+                if not has_v:
+                    outs.append(vo)     # слой 0 рождает v_first
+                return outs + [ho, tso, cso]
+
+            # форма выходов состояния -- из прогона (дёшево: только для нулевого котангента)
+            if dstate is None:
+                H, S = blk.tmix.H, blk.tmix.S
+                D = xin.shape[-1]
+                zero_state = [mx.zeros((B, H, S, S), mx.float32),
+                              mx.zeros((B, 1, D), xin.dtype), mx.zeros((B, 1, D), xin.dtype)]
+            cot = [dx[:, s:e]]
+            if not has_v:
+                cot.append(dv_total[:, s:e] if dv_total is not None
+                           else mx.zeros_like(v_first[:, s:e]))
+            cot += list(dstate) if dstate is not None else zero_state
+            g = mx.vjp(f, primals, cot)[1]
+            if ks:
+                blk.update(tree_unflatten(list(zip(ks, values))))
+            i = 0
+            ready = []
+            if need_input:
+                dx_chunks[c] = g[0]; ready.append(g[0]); i = 1
+                if has_v:
+                    dv_chunks[c] = g[1]; ready.append(g[1]); i = 2
+            if n_state:
+                dstate = tuple(g[i:i + 3]) if carry else None
+                ready += list(g[i:i + 3])
+                i += 3
+            else:
+                dstate = None
+            gk = g[i:]
+            pg = list(gk) if pg is None else [a + b for a, b in zip(pg, gk)]
+            mx.eval(ready, pg)
+        for k, gsum in zip(ks, pg or []):
+            _add(grads, f"blocks.{l}.{k}", gsum)
+        if need_input:
+            dx = mx.concatenate(dx_chunks, axis=1) if NC > 1 else dx_chunks[0]
+            if has_v:
+                dvl = mx.concatenate(dv_chunks, axis=1) if NC > 1 else dv_chunks[0]
+                dv_total = dvl if dv_total is None else dv_total + dvl
+        mx.eval(dx, dv_total, [grads[f"blocks.{l}.{k}"] for k in ks])
+        del block_input[l]
     return loss, tree_unflatten(list(grads.items()))

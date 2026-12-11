@@ -65,6 +65,9 @@ class LoRAConfig:
     # take the ordinary path. 1.5B, T=2048: peak 5.4 -> 2.9 GB of MLX memory.
     sequential_backward: bool = True
     loss_chunk_tokens:   int  = 256     # head + cross-entropy in pieces (0 = whole)
+    # >0: каждый блок -- кусками по T с передачей состояния (sequential.value_and_grad_tchunk):
+    # пик памяти обратного прохода -- кусок, а не вся длина. 0 -- прежний путь.
+    t_chunk:             int  = 0
     cache_limit_gb:   float = 1.5       # mx.set_cache_limit; <=0 disables
 
     # ── Logging / checkpoints ─────────────────────────────────────────────
@@ -150,6 +153,8 @@ def finetune(model, batches: Iterable[Tuple[mx.array, mx.array]], cfg: LoRAConfi
         model._grad_ckpt = False        # блоки пересчитывает сам обратный проход
 
         def grad_fn(m, x, y):
+            if cfg.t_chunk and cfg.t_chunk > 0:
+                return _seq.value_and_grad_tchunk(m, x, y, cfg.t_chunk, cfg.loss_chunk_tokens)
             return _seq.value_and_grad(m, x, y, cfg.loss_chunk_tokens)
 
     it = iter(batches)

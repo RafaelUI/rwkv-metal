@@ -18,6 +18,7 @@ p.add_argument("--B", type=int, default=1)
 p.add_argument("--lr", type=float, default=1e-3)
 p.add_argument("--text", action="store_true", help="батч из docs/*.md (World-токенизатор) вместо случайных токенов")
 p.add_argument("--steps", type=int, default=8)
+p.add_argument("--t_chunk", type=int, default=0, help="seq: блоки кусками по T (value_and_grad_tchunk)")
 a = p.parse_args(); a.path = os.path.expanduser(a.path)
 mx.set_cache_limit(int(1.5e9))
 t0 = time.perf_counter()
@@ -42,7 +43,8 @@ if a.mode == "ckpt":
     vg = lambda: gf(x, y)
 else:
     model._grad_ckpt = False
-    vg = lambda: seq.value_and_grad(model, x, y, loss_chunk=256)
+    vg = ((lambda: seq.value_and_grad_tchunk(model, x, y, a.t_chunk, loss_chunk=256)) if a.t_chunk
+          else (lambda: seq.value_and_grad(model, x, y, loss_chunk=256)))
 losses, times = [], []
 for i in range(a.steps):
     t1 = time.perf_counter()
@@ -53,6 +55,6 @@ for i in range(a.steps):
     if i == 0:
         finite = all(bool(mx.isfinite(v).all()) for _, v in tree_flatten(g))
 st = sorted(times[2:]) if len(times) > 3 else times
-print(f"RESULT mlx={mx.__version__} L={L} D={man['n_embd']} mode={a.mode} lora={a.layers} T={a.T} B={a.B} "
+print(f"RESULT mlx={mx.__version__} L={L} D={man['n_embd']} mode={a.mode} t_chunk={a.t_chunk} lora={a.layers} T={a.T} B={a.B} "
       f"trainable={info['trainable_pct']:.3f}% load_s={load_s:.1f} step_ms={1000*st[len(st)//2]:.0f} "
       f"text={a.text} lr={a.lr} grads_finite={finite} loss {losses[0]:.4f}->{losses[-1]:.4f}")

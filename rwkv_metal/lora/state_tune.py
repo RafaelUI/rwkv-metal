@@ -57,6 +57,7 @@ class StateTuneConfig:
     train:        Tuple[str, ...] = ("wkv",)    # ещё: "tmix_shift", "cmix_shift"
     sequential_backward: bool = True
     loss_chunk_tokens:   int = 256
+    t_chunk:             int = 0        # >0: блоки кусками по T (sequential.value_and_grad_tchunk)
     cache_limit_gb:      float = 0.25
 
     log_every:    int = 20
@@ -107,6 +108,8 @@ def _state_tune(model, batches, cfg, init, on_step) -> dict:
 
     if cfg.sequential_backward and _seq.supported(model):
         def grad_fn(m, x, y):
+            if cfg.t_chunk and cfg.t_chunk > 0:
+                return _seq.value_and_grad_tchunk(m, x, y, cfg.t_chunk, cfg.loss_chunk_tokens)
             return _seq.value_and_grad(m, x, y, cfg.loss_chunk_tokens)
     else:
         grad_fn = nn.value_and_grad(model, lambda m, x, y: m.loss(x, y).astype(mx.float32))
