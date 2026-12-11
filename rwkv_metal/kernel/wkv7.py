@@ -114,7 +114,7 @@ def wkv7_train(r, w, k, v, a, b, w_raw=False):
     return out[:, :T]
 
 
-def wkv7_train_with_state(r, w, k, v, a, b, h_in=None, w_raw=False):
+def wkv7_train_with_state(r, w, k, v, a, b, h_in=None, w_raw=False, doc_reset=None):
     """Как wkv7_train, но с явным начальным состоянием и возвратом конечного.
 
     h_in: [B, H, D, D] или None (нулевое состояние).
@@ -122,7 +122,22 @@ def wkv7_train_with_state(r, w, k, v, a, b, h_in=None, w_raw=False):
 
     Дифференцируемо по h_in тоже — VJP ядра отдаёт dh_in, что и позволяет
     учить поверх состояния (реранкер) или тюнить само состояние.
+
+    doc_reset: [B, T/16] (bool/int) или None -- упаковка документов в строку:
+    кусок c с флагом начинает документ, состояние заново из h_in (нули, если
+    h_in=None). T должно делиться на 16 (документы выровнены на куски).
+    h_out -- состояние конца строки (последнего документа).
     """
+    if doc_reset is not None:
+        B, T, H, D = r.shape
+        assert T % CHUNK == 0, f"упаковка: T={T} должно делиться на {CHUNK}"
+        assert doc_reset.shape == (B, T // CHUNK), (doc_reset.shape, (B, T // CHUNK))
+        if h_in is None:
+            h_in = mx.zeros((B, H, D, D), dtype=mx.float32)
+        key = ("docs", B, T, H, D, bool(w_raw))
+        if key not in _ckpt_state_cache:
+            _ckpt_state_cache[key] = make_wkv7_checkpoint_with_state(B, T, H, D, bool(w_raw), docs=True)
+        return _ckpt_state_cache[key](r, w, k, v, a, b, h_in, doc_reset)
     B, T, H, D = r.shape
     if h_in is None:
         h_in = mx.zeros((B, H, D, D), dtype=mx.float32)
@@ -326,13 +341,17 @@ def wkv7_infer(r, w, k, v, a, b, h, w_raw=False):
 
 # ─────────────────── Публичный API ──────────────────────────────────────────
 
-def wkv7(r, w, k, v, a, b, training=True, state=None, return_state=False, w_raw=False):
+def wkv7(r, w, k, v, a, b, training=True, state=None, return_state=False, w_raw=False,
+         doc_reset=None):
     """Единая точка входа.
 
     training=True, state=None, return_state=False  → (out, None), h0 = 0
     training=True, state и/или return_state        → (out, h_out), дифференцируемо по state
     training=False                                  → (out, h_out) на inference-ядре
     """
+    if doc_reset is not None:
+        assert training, "упаковка документов -- только путь обучения (checkpoint-ядро)"
+        return wkv7_train_with_state(r, w, k, v, a, b, state, w_raw=w_raw, doc_reset=doc_reset)
     if not training:
         return wkv7_infer(r, w, k, v, a, b, state, w_raw=w_raw)
     if state is None and not return_state:

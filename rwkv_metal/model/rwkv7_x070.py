@@ -17,6 +17,7 @@ lora.py работает без изменений (tmix.{r,k,v,o}_proj — те
 """
 
 import math
+import os
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.utils import checkpoint as _nn_checkpoint
@@ -30,7 +31,7 @@ from .state import RWKVState, gather_last
 # (1 - w < ~1e-3 / 2.4e-4) округляются ровно в 1.0 и перестают забывать.
 # Официальное ядро (и rwkv_lightning_cuda) считает w из сырого значения внутри
 # ядра в fp32. Ядра rwkv-metal всё равно приводят входы к fp32.
-W_FP32 = False
+W_FP32 = os.environ.get("RWKV_W_FP32", "0") != "0"
 
 # ЭКСПЕРИМЕНТ (12.12), по умолчанию выключен: подавать в ядро WKV СЫРОЕ значение
 # затухания (w0 + B(tanh(A(xw))), в типе модели), а w = exp(-e^-0.5*sigmoid(.)) и его
@@ -38,7 +39,8 @@ W_FP32 = False
 # то же, что W_FP32 (w не округляется к типу модели), но без промежуточных fp32-тензоров
 # sigmoid/exp, которые autograd держит на обратный проход. При W_IN_KERNEL флаг
 # W_FP32 не читается. Паддинг маски -- сырое W_RAW_PAD (даёт w = 1.0 ровно).
-W_IN_KERNEL = False
+# Переменная окружения RWKV_W_IN_KERNEL=1 включает его для замеров без правки скриптов.
+W_IN_KERNEL = os.environ.get("RWKV_W_IN_KERNEL", "0") != "0"
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -105,10 +107,20 @@ def lora_ranks(D: int) -> dict:
     return {"w": f(1.8, 0.5), "a": f(1.8, 0.5), "v": f(1.3, 0.5), "g": f(0.6, 0.8)}
 
 
-def _token_shift(x, x_prev=None):
+def _token_shift(x, x_prev=None, doc_start=None):
     # prev[t] = x[t-1]; prev[0] = x_prev или 0 (обучение)
     pad = mx.zeros_like(x[:, :1]) if x_prev is None else x_prev
-    return mx.concatenate([pad, x[:, :-1]], axis=1)
+    prev = mx.concatenate([pad, x[:, :-1]], axis=1)
+    if doc_start is not None:
+        # упаковка: на первом токене документа сдвиг берётся заново (как в t = 0)
+        prev = mx.where(doc_start[:, :, None], pad, prev)
+    return prev
+
+
+def doc_reset_chunks(doc_start):
+    """[B, T] флаги начала документа -> [B, T/16] флаги сброса кусков ядра WKV.
+    Документы обязаны начинаться на границе куска (см. pack_documents)."""
+    return doc_start[:, ::16].astype(mx.int32)
 
 
 class RWKV_Tmix_x070(nn.Module):
@@ -158,7 +170,7 @@ class RWKV_Tmix_x070(nn.Module):
         self.ln_x = nn.GroupNorm(H, D, eps=64e-5, affine=True, pytorch_compatible=True)
 
     def __call__(self, x, v_first, x_prev=None, h_in=None, mask=None,
-                 return_state=False):
+                 return_state=False, doc_start=None):
         """mask: [B, T] (1 — реальный токен, 0 — паддинг) либо None.
 
         Пад-позиции делаются НЕЙТРАЛЬНЫМИ для рекуррентности: w←1, k←0, b←0,
@@ -175,7 +187,7 @@ class RWKV_Tmix_x070(nn.Module):
         B, T, D = x.shape
         H, S = self.H, self.S
 
-        xx = _token_shift(x, x_prev) - x
+        xx = _token_shift(x, x_prev, doc_start) - x
         xr = x + xx * self.x_r
         xw = x + xx * self.x_w
         xk = x + xx * self.x_k
@@ -221,7 +233,12 @@ class RWKV_Tmix_x070(nn.Module):
             k_wkv = k_wkv * m       # обнуляет v·kᵀ
             b_wkv = b_wkv * m       # обнуляет sa·bᵀ
 
-        if T == 1:
+        if doc_start is not None:
+            # упаковка документов: сброс состояния к h_in в начале каждого документа
+            out, h_out = wkv7(r, w, k_wkv, v, -kk, b_wkv, training=True, state=h_in,
+                              return_state=True, w_raw=w_raw,
+                              doc_reset=doc_reset_chunks(doc_start))
+        elif T == 1:
             # Checkpoint-ядро требует T кратного 16, то есть один токен стоил
             # бы 16 шагов. Разворачиваем шаг в обычные MLX-операции: та же
             # математика, autograd бесплатно, в 16 раз меньше работы. Это путь
@@ -265,8 +282,8 @@ class RWKV_CMix_x070(nn.Module):
         self.key = nn.Linear(D, D * 4, bias=False)
         self.value = nn.Linear(D * 4, D, bias=False)
 
-    def __call__(self, x, x_prev=None):
-        xx = _token_shift(x, x_prev) - x   # шифтует СВОЙ вход, нулевой паддинг t=0
+    def __call__(self, x, x_prev=None, doc_start=None):
+        xx = _token_shift(x, x_prev, doc_start) - x   # шифтует СВОЙ вход, нулевой паддинг t=0
         xk = x + xx * self.x_k
         return dense(self.value, nn.relu(dense(self.key, xk)) ** 2)
 
@@ -280,7 +297,7 @@ class RWKVBlock(nn.Module):
         self.cmix = RWKV_CMix_x070(config)
 
     def __call__(self, x, v_first, h_in=None, mask=None, tmix_prev=None,
-                 cmix_prev=None, end_idx=None, return_state=False):
+                 cmix_prev=None, end_idx=None, return_state=False, doc_start=None):
         """Быстрый путь (без состояния) — ровно как раньше: token-shift
         стартует с нуля в каждом блоке, межблочного переноса нет.
 
@@ -304,13 +321,14 @@ class RWKVBlock(nn.Module):
         x1 = self.ln1(x)
         if return_state:
             h, v_first, h_out = self.tmix(x1, v_first, x_prev=tmix_prev,
-                                          h_in=h_in, mask=mask, return_state=True)
+                                          h_in=h_in, mask=mask, return_state=True,
+                                          doc_start=doc_start)
         else:
             h, v_first = self.tmix(x1, v_first, x_prev=tmix_prev, h_in=h_in,
-                                   mask=mask)
+                                   mask=mask, doc_start=doc_start)
         x = x + h
         x2 = self.ln2(x)
-        x = x + self.cmix(x2, x_prev=cmix_prev)
+        x = x + self.cmix(x2, x_prev=cmix_prev, doc_start=doc_start)
         if return_state:
             return x, v_first, h_out, gather_last(x1, end_idx), gather_last(x2, end_idx)
         return x, v_first
@@ -348,7 +366,8 @@ class RWKV7X070(nn.Module):
         mx.eval(self.parameters())
         return self
 
-    def body(self, idx, state=None, mask=None, end_idx=None, return_state=False):
+    def body(self, idx, state=None, mask=None, end_idx=None, return_state=False,
+             doc_start=None):
         """Всё кроме lm-головы; возвращает скрытые состояния [B, T, D].
 
         state:        RWKVState — продолжить с этого состояния (или None).
@@ -361,12 +380,27 @@ class RWKV7X070(nn.Module):
                       конце паддинга.
         return_state: вернуть (h, RWKVState) вместо h.
 
+        doc_start:    [B, T] bool -- упаковка документов в строку (pack_documents):
+                      на первом токене документа состояние WKV и оба сдвига
+                      начинаются заново (с нулей или подключённого state0).
+                      Документы -- на границах кусков по 16, хвосты -- маской.
+
         Путь с состоянием намеренно не оборачивается в gradient checkpointing:
         он существует ради инференса и обучения НАД замороженной базой, где
         пересчёт активаций ничего не экономит.
         """
         x = self.ln0(self.emb(idx))
         v_first = None
+
+        if doc_start is not None and not return_state and state is None:
+            for block in self.blocks:
+                if self._grad_ckpt:
+                    x, v_first = _nn_checkpoint(
+                        block, lambda a, b, blk=block: blk(a, b, mask=mask, doc_start=doc_start)
+                    )(x, v_first)
+                else:
+                    x, v_first = block(x, v_first, mask=mask, doc_start=doc_start)
+            return self.ln_out(x)
 
         if not return_state and state is None:
             for block in self.blocks:
@@ -384,11 +418,12 @@ class RWKV7X070(nn.Module):
             if return_state:
                 x, v_first, h_out, ts, cs = block(
                     x, v_first, h_in=h_in, mask=mask, tmix_prev=tprev,
-                    cmix_prev=cprev, end_idx=end_idx, return_state=True)
+                    cmix_prev=cprev, end_idx=end_idx, return_state=True,
+                    doc_start=doc_start)
                 wkvs.append(h_out); tshifts.append(ts); cshifts.append(cs)
             else:
                 x, v_first = block(x, v_first, h_in=h_in, mask=mask,
-                                   tmix_prev=tprev, cmix_prev=cprev)
+                                   tmix_prev=tprev, cmix_prev=cprev, doc_start=doc_start)
 
         h = self.ln_out(x)
         if return_state:
@@ -405,10 +440,24 @@ class RWKV7X070(nn.Module):
                           return_state=True)
         return st
 
-    def __call__(self, idx):
-        return dense(self.head, self.body(idx))
+    def __call__(self, idx, mask=None, doc_start=None):
+        if mask is None and doc_start is None:
+            return dense(self.head, self.body(idx))
+        return dense(self.head, self.body(idx, mask=mask, doc_start=doc_start))
 
-    def loss(self, idx, targets):
+    def loss(self, idx, targets, weights=None, mask=None, doc_start=None):
+        """Средний CE. weights [B, T] (по выбору) -- вес лосса на токен:
+        sum(w * ce) / sum(w) (0 -- токен не учится: паддинг упаковки, промпт).
+        mask/doc_start -- см. body (упаковка документов)."""
+        if weights is not None or mask is not None or doc_start is not None:
+            logits = self(idx, mask=mask, doc_start=doc_start)
+            B, T, V = logits.shape
+            ce = nn.losses.cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T),
+                                         reduction="none").astype(mx.float32)
+            if weights is None:
+                return ce.mean()
+            wt = weights.reshape(B * T).astype(mx.float32)
+            return (ce * wt).sum() / mx.maximum(wt.sum(), 1e-9)
         chunk = getattr(self, "_loss_chunk", None)
         if chunk:
             return self._loss_chunked(idx, targets, int(chunk))

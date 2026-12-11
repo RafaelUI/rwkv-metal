@@ -23,6 +23,8 @@ p.add_argument("--ckpt", type=int, default=0)
 p.add_argument("--mode", choices=["sync", "async"], default="sync")
 p.add_argument("--math_mode", default="", help="safe|relaxed|fast для mx.fast.metal_kernel (только 0.32+)")
 p.add_argument("--w_fp32", type=int, default=0)
+p.add_argument("--w_in_kernel", type=int, default=0, help="rwkv7_x070.W_IN_KERNEL")
+p.add_argument("--native", type=int, default=0, help="wkv7_checkpoint.NATIVE_INPUTS")
 p.add_argument("--cache_gb", type=float, default=-1)
 p.add_argument("--loss_chunk", type=int, default=0)
 p.add_argument("--steps", type=int, default=30)
@@ -42,7 +44,8 @@ cfg = PretrainConfig(n_layer=a.layers, n_embd=a.dim, vocab_size=a.vocab, head_si
                      ctx_len=a.ctx, batch_size=a.batch, grad_checkpoint=bool(a.ckpt),
                      resume=False, wandb=False)
 mx.random.seed(0)
-import rwkv_metal.model.rwkv7_x070 as _X; _X.W_FP32 = bool(a.w_fp32)
+import rwkv_metal.model.rwkv7_x070 as _X; _X.W_FP32 = bool(a.w_fp32); _X.W_IN_KERNEL = bool(a.w_in_kernel)
+import importlib; importlib.import_module("rwkv_metal.kernel.wkv7_checkpoint").NATIVE_INPUTS = bool(a.native)
 model = RWKV7X070(cfg)
 model._grad_ckpt = cfg.grad_checkpoint
 model._loss_chunk = a.loss_chunk or None
@@ -87,5 +90,5 @@ losses = run(a.steps, a.warmup)
 dt = time.perf_counter() - t0
 tok = a.steps * a.batch * a.ctx
 print(f"RESULT mlx={mx.__version__} L={a.layers} D={a.dim} T={a.ctx} B={a.batch} ckpt={a.ckpt} "
-      f"mode={a.mode} lchunk={a.loss_chunk} cache_gb={a.cache_gb} math={a.math_mode or "default"} w_fp32={a.w_fp32} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
+      f"mode={a.mode} lchunk={a.loss_chunk} cache_gb={a.cache_gb} math={a.math_mode or "default"} w_fp32={a.w_fp32} w_in_kernel={a.w_in_kernel} native={a.native} step_ms={1000*dt/a.steps:.1f} tok_s={tok/dt:.0f} "
       f"loss_first={losses[0]:.4f} loss_last={losses[-1]:.4f}")

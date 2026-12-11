@@ -67,6 +67,45 @@ inline float wkv_decay(float x) { return metal::precise::exp(-0.606531f * wkv_si
 """
 
 
+# ── Упаковка документов в строку (12.12), ПО ВЫБОРУ ─────────────────────────────
+# docs=True: ядро получает `reset` [B, N] (int32, N = T/16) -- 1, если кусок c
+# начинает новый документ. Тогда в начале куска состояние берётся заново из h_in
+# (нули или подключённое начальное состояние), а в обратном ядре градиент по
+# состоянию на этой границе уходит в dh_in и дальше влево не течёт. Документы
+# выравниваются на границу куска (хвост -- паддинг маской, w = 1): так обратной
+# реконструкции h_prev = (h - ...)/w не нужно переходить через сброс -- каждый
+# кусок стартует со своего сохранённого чекпоинта. Сброс в куске 0 ничего не
+# меняет (он и так стартует с h_in). Идея -- rwkv_lightning_cuda (offsets,
+# doc_start, doc_initial_state); там сброс потокенный, здесь -- по кускам.
+
+
+def _docs_fwd(src):
+    return _sub1(src, """    for (uint c=0; c<N_CHUNKS_C; c++) {
+        for (uint t=0; t<CHUNK_C; t++) {""", """    for (uint c=0; c<N_CHUNKS_C; c++) {
+        if (c > 0 && reset[bi*N_CHUNKS_C + c] != 0)
+            for (uint dk=0; dk<HEAD_SIZE_C; dk++) h_row[dk] = h_in[hb+dk];
+        for (uint t=0; t<CHUNK_C; t++) {""")
+
+
+def _docs_bwd(src, row, base, idx):
+    """Граница документа в обратном ядре: градиент строки `row` -> dh_in (+=,
+    выход обнулён init_value), дальше влево -- ноль."""
+    plus = " + " if row == "dst" else "+"     # v2 пишет `hrow + j`, v1 -- `hb+dk`
+    old = f"""        }}
+    }}
+    for (uint {idx}=0; {idx}<HEAD_SIZE_C; {idx}++) dh_in_out[{base}{plus}{idx}] = {row}[{idx}];"""
+    zero_t = " dstT[j] = 0.0f;" if row == "dst" else ""
+    new = f"""        }}
+        if (c > 0 && reset[{"bidx" if row == "dst" else "bi"}*N_CHUNKS_C + (uint)c] != 0) {{
+            for (uint {idx}=0; {idx}<HEAD_SIZE_C; {idx}++) {{
+                dh_in_out[{base}+{idx}] += {row}[{idx}]; {row}[{idx}] = 0.0f;{zero_t if idx == "j" else ""}
+            }}
+        }}
+    }}
+    for (uint {idx}=0; {idx}<HEAD_SIZE_C; {idx}++) dh_in_out[{base}+{idx}] += {row}[{idx}];"""
+    return _sub1(src, old, new)
+
+
 def _ins(xs, native):
     """Входы ядра: fp32-копии (как было) либо как есть (NATIVE_INPUTS)."""
     if native:
@@ -88,8 +127,8 @@ _W_RAW_LOAD = ("float _wr = (float)w[base+{i}]; float _s = wkv_sig(_wr); "
                "float wfac = -0.606531f * _w * (_s * (1.0f - _s));")
 
 
-def _get_ckpt_fwd(H: int, T: int, w_raw: bool = False):
-    key = (H, T, w_raw)
+def _get_ckpt_fwd(H: int, T: int, w_raw: bool = False, docs: bool = False):
+    key = (H, T, w_raw, docs)
     if key in _fwd_cache: return _fwd_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -161,17 +200,19 @@ constant uint ACC_C       = {ACC_FWD};
     if w_raw:
         src = _sub1(src, "w_sh[dv]=w[base+dv];", "w_sh[dv]=wkv_decay((float)w[base+dv]);")
         hdr += _W_HELPERS
+    if docs:
+        src = _docs_fwd(src)
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_fwd_H{H}_T{T}" + ("_wraw" if w_raw else ""),
-        input_names=["r","w","k","v","a","b","h_in"],
+        name=f"wkv7_ckpt_fwd_H{H}_T{T}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        input_names=["r","w","k","v","a","b","h_in"] + (["reset"] if docs else []),
         output_names=["out","h_out","sa_out","h_checkpoints"],
         header=hdr, source=src,
     )
     _fwd_cache[key] = kern
     return kern
 
-def _get_ckpt_bwd(H: int, T: int, w_raw: bool = False):
-    key = (H, T, w_raw)
+def _get_ckpt_bwd(H: int, T: int, w_raw: bool = False, docs: bool = False):
+    key = (H, T, w_raw, docs)
     if key in _bwd_cache: return _bwd_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -296,9 +337,12 @@ constant uint TS_C        = {TILE_BWD};
         src = _sub1(src, "w_sh[dv]=w[base+dv];", _W_RAW_LOAD.format(i="dv"))
         src = _sub1(src, "dw_out[base+dv] = dw_val;", "dw_out[base+dv] = dw_val * wfac;")
         hdr += _W_HELPERS
+    if docs:
+        src = _docs_bwd(src, "C_row", "hb", "dk")
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_bwd_H{H}_T{T}" + ("_wraw" if w_raw else ""),
-        input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"],
+        name=f"wkv7_ckpt_bwd_H{H}_T{T}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"]
+                    + (["reset"] if docs else []),
         output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
         header=hdr, source=src, atomic_outputs=False,
     )
@@ -364,8 +408,8 @@ def _dot4(dst, expr_a, expr_b, n=HEAD_SIZE):
     return "\n".join(lines)
 
 
-def _get_ckpt_bwd_v2(H: int, T: int, w_raw: bool = False):
-    key = (H, T, w_raw)
+def _get_ckpt_bwd_v2(H: int, T: int, w_raw: bool = False, docs: bool = False):
+    key = (H, T, w_raw, docs)
     if key in _bwd2_cache: return _bwd2_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -479,9 +523,12 @@ __DA__
         src = _sub1(src, "w_sh[i]=w[base+i];", _W_RAW_LOAD.format(i="i"))
         src = _sub1(src, "dw_out[base+i] = dw;", "dw_out[base+i] = dw * wfac;")
         hdr += _W_HELPERS
+    if docs:
+        src = _docs_bwd(src, "dst", "hrow", "j")
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_bwd2_H{H}_T{T}" + ("_wraw" if w_raw else ""),
-        input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"],
+        name=f"wkv7_ckpt_bwd2_H{H}_T{T}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"]
+                    + (["reset"] if docs else []),
         output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
         header=hdr, source=src, atomic_outputs=False,
     )
@@ -490,49 +537,74 @@ __DA__
 
 
 def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
-                                    w_raw: bool = False):
+                                    w_raw: bool = False, docs: bool = False):
     """
     Create a stateful checkpoint-kernel function.
 
     The returned callable accepts ``(r, w, k, v, a, b, h_in)`` and returns
     ``(out, h_out)``. Exposing the boundary state makes the full VJP, including
     ``d_h_in``, available for correctness tests and state-tuning use cases.
+
+    docs=True: callable takes ``(r, w, k, v, a, b, h_in, reset)``, reset [B, T/16]
+    int -- кусок начинает новый документ (состояние заново из h_in).
     """
     assert T % CHUNK == 0, f"T={T} должно делиться на CHUNK={CHUNK}"
     N = T // CHUNK
 
-    @mx.custom_function
-    def _fwd(r, w, k, v, a, b, h_in):
-        res = _get_ckpt_fwd(H, T, w_raw)(
-            inputs=_ins([r, w, k, v, a, b], NATIVE_INPUTS) + [h_in.astype(mx.float32)],
+    def run_fwd(r, w, k, v, a, b, h_in, extra):
+        res = _get_ckpt_fwd(H, T, w_raw, docs)(
+            inputs=_ins([r, w, k, v, a, b], NATIVE_INPUTS) + [h_in.astype(mx.float32)] + extra,
             grid=(B*H, D, 1), threadgroup=(1, D, 1),
             output_shapes=[(B,T,H,D), (B,H,D,D), (B,T,H,D), (B,H,N,D,D)],
             output_dtypes=[mx.float32]*4,
         )
         return res[0], res[1], res[2], res[3]
 
-    @_fwd.vjp
-    def _vjp(primals, cotangents, outputs):
-        r, w, k, v, a, b, h_in = primals
+    def run_bwd(primals, cotangents, outputs, extra):
+        r, w, k, v, a, b, h_in = primals[:7]
         d_out, d_h_out, _, _ = cotangents
         _, _, sa_fwd, h_ckpts = outputs
         # mx.eval убран — Metal kernel принимает lazy tensors,
         # mx.compile запрещает eval внутри трансформаций
-        _bwd = _get_ckpt_bwd_v2(H, T, w_raw) if BWD_V2 else _get_ckpt_bwd(H, T, w_raw)
+        _bwd = (_get_ckpt_bwd_v2(H, T, w_raw, docs) if BWD_V2
+                else _get_ckpt_bwd(H, T, w_raw, docs))
         res = _bwd(
             inputs=(_ins([r, w, k, v, a, b], NATIVE_INPUTS)
-                    + [x.astype(mx.float32) for x in [h_ckpts, sa_fwd, d_out, d_h_out]]),
+                    + [x.astype(mx.float32) for x in [h_ckpts, sa_fwd, d_out, d_h_out]] + extra),
             grid=(B*H*D, 1, 1), threadgroup=(D, 1, 1),
             output_shapes=[(B,T,H,D)]*6 + [(B,H,D,D)],
             output_dtypes=[mx.float32]*7,
+            init_value=0.0 if docs else None,   # docs: dh_in копится (+=)
         )
         # Приводим градиенты к dtype примала — нужно для bf16/fp16 моделей
-        grads = [res[0], res[1], res[2], res[3], res[4], res[5], res[6]]
-        return [g.astype(p.dtype) for g, p in zip(grads, primals)]
+        return [g.astype(p.dtype) for g, p in zip(res, primals[:7])]
 
-    def wkv7_train_with_state(r, w, k, v, a, b, h_in):
-        out, h_out, _, _ = _fwd(r, w, k, v, a, b, h_in)
-        return out, h_out
+    if not docs:
+        @mx.custom_function
+        def _fwd(r, w, k, v, a, b, h_in):
+            return run_fwd(r, w, k, v, a, b, h_in, [])
+
+        @_fwd.vjp
+        def _vjp(primals, cotangents, outputs):
+            return run_bwd(primals, cotangents, outputs, [])
+
+        def wkv7_train_with_state(r, w, k, v, a, b, h_in):
+            out, h_out, _, _ = _fwd(r, w, k, v, a, b, h_in)
+            return out, h_out
+    else:
+        @mx.custom_function
+        def _fwd(r, w, k, v, a, b, h_in, reset):
+            return run_fwd(r, w, k, v, a, b, h_in, [reset.astype(mx.int32)])
+
+        @_fwd.vjp
+        def _vjp(primals, cotangents, outputs):
+            reset = primals[7]
+            return (run_bwd(primals, cotangents, outputs, [reset.astype(mx.int32)])
+                    + [mx.zeros_like(reset)])
+
+        def wkv7_train_with_state(r, w, k, v, a, b, h_in, reset):
+            out, h_out, _, _ = _fwd(r, w, k, v, a, b, h_in, reset)
+            return out, h_out
 
     return wkv7_train_with_state
 

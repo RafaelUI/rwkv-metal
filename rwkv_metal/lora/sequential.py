@@ -90,7 +90,7 @@ def _add(grads: dict, name: str, gk: mx.array) -> mx.array:
     return gk
 
 
-def forward_trace(model, x: mx.array, first: Optional[int], stride: int = 1):
+def forward_trace(model, x: mx.array, first: Optional[int], stride: int = 1, block_kw=None):
     """Прямой проход без градиента. Возвращает (выход последнего блока -- до
     ln_out, входы блоков начиная с `first`, v_first).
 
@@ -111,16 +111,17 @@ def forward_trace(model, x: mx.array, first: Optional[int], stride: int = 1):
         _ws.release_stem(model)
     block_input = {}
     v_first = None
+    kw = block_kw or {}
     for l, blk in enumerate(blocks):
         if l >= first and (l - first) % stride == 0:
             block_input[l] = h
-        h, v_first = blk(h, v_first)
+        h, v_first = blk(h, v_first, **kw)
         mx.eval(h, v_first)
         _ws.release_layer(model, l)
     return h, block_input, v_first
 
 
-def _restore_input(model, block_input: dict, l: int, first: int, v_first):
+def _restore_input(model, block_input: dict, l: int, first: int, v_first, block_kw=None):
     """Вход блока `l` при записи с шагом: пересчёт отрезка от ближайшего
     записанного входа ниже. Входы отрезка кладутся в `block_input` -- следующие
     блоки сверху вниз берут их оттуда же."""
@@ -129,14 +130,14 @@ def _restore_input(model, block_input: dict, l: int, first: int, v_first):
     s = max(j for j in block_input if j < l)
     h = block_input[s]
     for j in range(s, l):
-        h, _ = model.blocks[j](h, v_first if j > 0 else None)
+        h, _ = model.blocks[j](h, v_first if j > 0 else None, **(block_kw or {}))
         mx.eval(h)
         _ws.release_layer(model, j)
         block_input[j + 1] = h
 
 
 def backward_blocks(model, block_input: dict, v_first, dx: mx.array, grads: dict,
-                    first: Optional[int], x: Optional[mx.array] = None):
+                    first: Optional[int], x: Optional[mx.array] = None, block_kw=None):
     """Блоки сверху вниз от котангента `dx` на выходе последнего блока.
     Градиенты ПРИБАВЛЯЮТСЯ к `grads` (несколько пачек на один шаг); входы
     блоков освобождаются по ходу. `x` (токены) нужен, только если обучается
@@ -155,7 +156,7 @@ def backward_blocks(model, block_input: dict, v_first, dx: mx.array, grads: dict
         ks = keys[l]
         current = dict(tree_flatten(blk.trainable_parameters()))
         values = [current[k] for k in ks]
-        _restore_input(model, block_input, l, first, v_first)
+        _restore_input(model, block_input, l, first, v_first, block_kw)
         xin = block_input[l]
         has_v = l > 0
         # У нижнего обучаемого блока котангенты по входу никому не нужны: ниже
@@ -170,13 +171,15 @@ def backward_blocks(model, block_input: dict, v_first, dx: mx.array, grads: dict
         primals += values
         outputs_v = not has_v      # слой 0 сам рождает v_first
 
+        kw = block_kw or {}
+
         def f(*ins, blk=blk, ks=ks, xin=xin, has_v=has_v, need_input=need_input,
               n_data=n_data, outputs_v=outputs_v):
             if ks:
                 blk.update(tree_unflatten(list(zip(ks, ins[n_data:]))))
             xi = ins[0] if need_input else xin
             vi = (ins[1] if need_input else v_first) if has_v else None
-            xo, vo = blk(xi, vi)
+            xo, vo = blk(xi, vi, **kw)
             return [xo, vo] if outputs_v else [xo]
 
         cotangents = [dx]
@@ -235,11 +238,16 @@ def loss_piece_positions(loss_chunk: Optional[int], batch: int, length: int) -> 
 
 
 def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 256,
-                   trace_stride: int = 1):
+                   trace_stride: int = 1, weights: Optional[mx.array] = None,
+                   mask: Optional[mx.array] = None, doc_start: Optional[mx.array] = None):
     """(лосс, дерево градиентов) -- как `nn.value_and_grad(model, loss)(model, x, y)`
     для `model.loss`, обратным проходом по блокам. `loss_chunk` -- позиций
     головы на весь батч за раз (`loss_piece_positions`); `trace_stride` -- запись
-    входов блоков с шагом (`forward_trace`)."""
+    входов блоков с шагом (`forward_trace`).
+
+    weights [B, T] -- вес лосса на токен (как `RWKV7X070.loss`): лосс --
+    sum(w * ce) / sum(w). mask / doc_start -- упаковка документов (`body`).
+    Без них путь побитно прежний."""
     global CALLS
     CALLS += 1
     blocks = model.blocks
@@ -253,12 +261,21 @@ def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 
     first = with_params[0]
 
     # ── 1. прямой проход без градиента: входы обучаемых блоков ──
-    h, block_input, v_first = forward_trace(model, x, first, trace_stride)
+    block_kw = {}
+    if mask is not None:
+        block_kw["mask"] = mask
+    if doc_start is not None:
+        block_kw["doc_start"] = doc_start
+    h, block_input, v_first = forward_trace(model, x, first, trace_stride, block_kw)
 
     # ── 2. ln_out, голова и лосс: по кускам ──
     hn = model.ln_out(h)
     mx.eval(hn)
-    scale = mx.array(1.0 / (B * T), dtype=mx.float32)
+    if weights is None:
+        scale = mx.array(1.0 / (B * T), dtype=mx.float32)
+    else:
+        wts = weights.astype(mx.float32)
+        scale = 1.0 / mx.maximum(wts.sum(), 1e-9)
     step = loss_piece_positions(loss_chunk, B, T)
     total = mx.array(0.0, dtype=mx.float32)
     pieces = []
@@ -266,11 +283,17 @@ def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 
         hi = min(lo + step, T)
         targets = y[:, lo:hi].reshape(-1)
 
-        def piece(hc, targets=targets):
+        wpiece = None if weights is None else wts[:, lo:hi].reshape(-1)
+
+        def piece(hc, targets=targets, wpiece=wpiece):
             logits = _x070.dense(model.head, hc)
             V = logits.shape[-1]
-            return nn.losses.cross_entropy(logits.reshape(-1, V), targets,
-                                           reduction="sum").astype(mx.float32)
+            if wpiece is None:
+                return nn.losses.cross_entropy(logits.reshape(-1, V), targets,
+                                               reduction="sum").astype(mx.float32)
+            ce = nn.losses.cross_entropy(logits.reshape(-1, V), targets,
+                                         reduction="none").astype(mx.float32)
+            return (ce * wpiece).sum()
 
         value, g = mx.vjp(piece, [hn[:, lo:hi]], [scale])
         mx.eval(value[0], g[0])
@@ -285,5 +308,5 @@ def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 
 
     # ── 3. блоки сверху вниз ──
     grads = {}
-    backward_blocks(model, block_input, v_first, dx, grads, first)
+    backward_blocks(model, block_input, v_first, dx, grads, first, block_kw=block_kw)
     return loss, tree_unflatten(list(grads.items()))
