@@ -38,8 +38,58 @@ TILE_BWD = 16
 _fwd_cache: dict = {}
 _bwd_cache: dict = {}
 
-def _get_ckpt_fwd(H: int, T: int):
-    key = (H, T)
+# ── Входы ядра в собственном типе (12.12), ПО ВЫБОРУ ─────────────────────────
+# Раньше каждый вход (r, w, k, v, a, b) перед ядром приводился к fp32 отдельной
+# операцией MLX: для bf16/fp16-модели это шесть копий [B, T, H, 64] в fp32 на
+# прямой проход и столько же на обратный. Ядро и так читает значение в float
+# (`a_sh[dv] = a[...]`), поэтому bf16 -> float внутри ядра даёт те же биты, что
+# astype снаружи: выход и градиенты ПОБИТНО прежние (гейт tests/test_wkv_w_raw.py).
+# По умолчанию выключено (поведение прежнее); флаг читается на каждый вызов.
+NATIVE_INPUTS = os.environ.get("WKV_NATIVE_INPUTS", "0") != "0"
+
+# ── Затухание w из сырого значения внутри ядра (12.12), ПО ВЫБОРУ ──────────────
+# При w_raw=True вход `w` -- значение ДО активации (w0 + B(tanh(A(xw))) в x070),
+# ядро само считает w = exp(-e^-0.5 * sigmoid(raw)) в fp32, а обратное ядро
+# отдаёт градиент по сырому значению (dw * dw/draw). Формула сигмоиды -- как в
+# MLX (unary_ops.h, Sigmoid), экспонента -- precise: прямой проход совпадает с
+# путём rwkv7_x070.W_FP32 (w в fp32, посчитанный операциями MLX).
+# Идея -- rwkv_lightning_cuda (effective_w в rwkv7_statepassing_clampw.cu);
+# код свой. Паддинг для сырого значения -- W_RAW_PAD: sigmoid(-60) ~ 9e-27,
+# w = exp(-5e-27) = 1.0f ровно, градиент ~ 0.
+W_RAW_PAD = -60.0
+
+_W_HELPERS = r"""
+inline float wkv_sig(float x) {
+    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : 1.0f - y;
+}
+inline float wkv_decay(float x) { return metal::precise::exp(-0.606531f * wkv_sig(x)); }
+"""
+
+
+def _ins(xs, native):
+    """Входы ядра: fp32-копии (как было) либо как есть (NATIVE_INPUTS)."""
+    if native:
+        return list(xs)
+    return [x.astype(mx.float32) for x in xs]
+
+def _sub1(src, old, new):
+    """Подстановка ровно одного вхождения: правка исходника ядра не должна
+    молча промахнуться (иначе w_raw-ядро стало бы обычным)."""
+    assert src.count(old) == 1, (old, src.count(old))
+    return src.replace(old, new)
+
+
+# Загрузка w в обратном ядре при w_raw: тот же w, что в прямом (те же операции --
+# те же биты, иначе реконструкция h_prev = (h - ...)/w разойдётся), и множитель
+# цепного правила d w / d raw = -0.606531 * w * s * (1 - s), как в vjp MLX.
+_W_RAW_LOAD = ("float _wr = (float)w[base+{i}]; float _s = wkv_sig(_wr); "
+               "float _w = metal::precise::exp(-0.606531f * _s); w_sh[{i}] = _w; "
+               "float wfac = -0.606531f * _w * (_s * (1.0f - _s));")
+
+
+def _get_ckpt_fwd(H: int, T: int, w_raw: bool = False):
+    key = (H, T, w_raw)
     if key in _fwd_cache: return _fwd_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -108,8 +158,11 @@ constant uint ACC_C       = {ACC_FWD};
     }
     for (uint dk=0; dk<HEAD_SIZE_C; dk++) h_out[hb+dk] = h_row[dk];
 """
+    if w_raw:
+        src = _sub1(src, "w_sh[dv]=w[base+dv];", "w_sh[dv]=wkv_decay((float)w[base+dv]);")
+        hdr += _W_HELPERS
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_fwd_H{H}_T{T}",
+        name=f"wkv7_ckpt_fwd_H{H}_T{T}" + ("_wraw" if w_raw else ""),
         input_names=["r","w","k","v","a","b","h_in"],
         output_names=["out","h_out","sa_out","h_checkpoints"],
         header=hdr, source=src,
@@ -117,8 +170,8 @@ constant uint ACC_C       = {ACC_FWD};
     _fwd_cache[key] = kern
     return kern
 
-def _get_ckpt_bwd(H: int, T: int):
-    key = (H, T)
+def _get_ckpt_bwd(H: int, T: int, w_raw: bool = False):
+    key = (H, T, w_raw)
     if key in _bwd_cache: return _bwd_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -239,8 +292,12 @@ constant uint TS_C        = {TILE_BWD};
     for (uint dk=0; dk<HEAD_SIZE_C; dk++) dh_in_out[hb+dk] = C_row[dk];
 #undef TILED_REDUCE
 """
+    if w_raw:
+        src = _sub1(src, "w_sh[dv]=w[base+dv];", _W_RAW_LOAD.format(i="dv"))
+        src = _sub1(src, "dw_out[base+dv] = dw_val;", "dw_out[base+dv] = dw_val * wfac;")
+        hdr += _W_HELPERS
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_bwd_H{H}_T{T}",
+        name=f"wkv7_ckpt_bwd_H{H}_T{T}" + ("_wraw" if w_raw else ""),
         input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"],
         output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
         header=hdr, source=src, atomic_outputs=False,
@@ -307,8 +364,8 @@ def _dot4(dst, expr_a, expr_b, n=HEAD_SIZE):
     return "\n".join(lines)
 
 
-def _get_ckpt_bwd_v2(H: int, T: int):
-    key = (H, T)
+def _get_ckpt_bwd_v2(H: int, T: int, w_raw: bool = False):
+    key = (H, T, w_raw)
     if key in _bwd2_cache: return _bwd2_cache[key]
     N = T // CHUNK
     hdr = f"""
@@ -418,8 +475,12 @@ __DA__
     }.items():
         src = src.replace(tag, _dot4(dst_, ea, eb))
 
+    if w_raw:
+        src = _sub1(src, "w_sh[i]=w[base+i];", _W_RAW_LOAD.format(i="i"))
+        src = _sub1(src, "dw_out[base+i] = dw;", "dw_out[base+i] = dw * wfac;")
+        hdr += _W_HELPERS
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_bwd2_H{H}_T{T}",
+        name=f"wkv7_ckpt_bwd2_H{H}_T{T}" + ("_wraw" if w_raw else ""),
         input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"],
         output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
         header=hdr, source=src, atomic_outputs=False,
@@ -428,7 +489,8 @@ __DA__
     return kern
 
 
-def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE):
+def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
+                                    w_raw: bool = False):
     """
     Create a stateful checkpoint-kernel function.
 
@@ -441,8 +503,8 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE):
 
     @mx.custom_function
     def _fwd(r, w, k, v, a, b, h_in):
-        res = _get_ckpt_fwd(H, T)(
-            inputs=[x.astype(mx.float32) for x in [r, w, k, v, a, b, h_in]],
+        res = _get_ckpt_fwd(H, T, w_raw)(
+            inputs=_ins([r, w, k, v, a, b], NATIVE_INPUTS) + [h_in.astype(mx.float32)],
             grid=(B*H, D, 1), threadgroup=(1, D, 1),
             output_shapes=[(B,T,H,D), (B,H,D,D), (B,T,H,D), (B,H,N,D,D)],
             output_dtypes=[mx.float32]*4,
@@ -456,9 +518,10 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE):
         _, _, sa_fwd, h_ckpts = outputs
         # mx.eval убран — Metal kernel принимает lazy tensors,
         # mx.compile запрещает eval внутри трансформаций
-        _bwd = _get_ckpt_bwd_v2(H, T) if BWD_V2 else _get_ckpt_bwd(H, T)
+        _bwd = _get_ckpt_bwd_v2(H, T, w_raw) if BWD_V2 else _get_ckpt_bwd(H, T, w_raw)
         res = _bwd(
-            inputs=[x.astype(mx.float32) for x in [r, w, k, v, a, b, h_ckpts, sa_fwd, d_out, d_h_out]],
+            inputs=(_ins([r, w, k, v, a, b], NATIVE_INPUTS)
+                    + [x.astype(mx.float32) for x in [h_ckpts, sa_fwd, d_out, d_h_out]]),
             grid=(B*H*D, 1, 1), threadgroup=(D, 1, 1),
             output_shapes=[(B,T,H,D)]*6 + [(B,H,D,D)],
             output_dtypes=[mx.float32]*7,
@@ -474,12 +537,12 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE):
     return wkv7_train_with_state
 
 
-def make_wkv7_checkpoint(B: int, T: int, H: int, D: int = HEAD_SIZE):
+def make_wkv7_checkpoint(B: int, T: int, H: int, D: int = HEAD_SIZE, w_raw: bool = False):
     """
     Создаёт функцию wkv7_train использующую checkpoint-kernel.
     Принимает те же аргументы что wkv7_train из wkv7.py.
     """
-    wkv7_train_with_state = make_wkv7_checkpoint_with_state(B, T, H, D)
+    wkv7_train_with_state = make_wkv7_checkpoint_with_state(B, T, H, D, w_raw)
     h0 = mx.zeros((B, H, D, D))
 
     def wkv7_train(r, w, k, v, a, b):

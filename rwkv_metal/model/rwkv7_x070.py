@@ -21,6 +21,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.utils import checkpoint as _nn_checkpoint
 from ..kernel.wkv7 import wkv7, wkv7_step
+from ..kernel.wkv7_checkpoint import W_RAW_PAD
 from .state import RWKVState, gather_last
 
 # ЭКСПЕРИМЕНТ (10.12), по умолчанию выключен: подавать затухание w в ядро WKV в
@@ -30,6 +31,14 @@ from .state import RWKVState, gather_last
 # Официальное ядро (и rwkv_lightning_cuda) считает w из сырого значения внутри
 # ядра в fp32. Ядра rwkv-metal всё равно приводят входы к fp32.
 W_FP32 = False
+
+# ЭКСПЕРИМЕНТ (12.12), по умолчанию выключен: подавать в ядро WKV СЫРОЕ значение
+# затухания (w0 + B(tanh(A(xw))), в типе модели), а w = exp(-e^-0.5*sigmoid(.)) и его
+# градиент считать внутри ядра в fp32 (kernel/wkv7_checkpoint.py, w_raw). По числам --
+# то же, что W_FP32 (w не округляется к типу модели), но без промежуточных fp32-тензоров
+# sigmoid/exp, которые autograd держит на обратный проход. При W_IN_KERNEL флаг
+# W_FP32 не читается. Паддинг маски -- сырое W_RAW_PAD (даёт w = 1.0 ровно).
+W_IN_KERNEL = False
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -186,8 +195,10 @@ class RWKV_Tmix_x070(nn.Module):
 
         # decay: exp(-exp(-0.5) * sigmoid(w0 + B(tanh(A(xw)))))
         w = self.w_lora_B(mx.tanh(self.w_lora_A(xw)))
-        w = mx.exp(-0.606531 * mx.sigmoid(w.astype(mx.float32)))
-        w = w if W_FP32 else w.astype(x.dtype)
+        w_raw = W_IN_KERNEL
+        if not w_raw:
+            w = mx.exp(-0.606531 * mx.sigmoid(w.astype(mx.float32)))
+            w = w if W_FP32 else w.astype(x.dtype)
         w = w.reshape(B, T, H, S)
 
         kk = l2_norm(k * self.k_k)
@@ -203,7 +214,10 @@ class RWKV_Tmix_x070(nn.Module):
         k_wkv, b_wkv = k, kk * a
         if mask is not None:
             m = mask.reshape(B, T, 1, 1).astype(w.dtype)
-            w = w * m + (1.0 - m)   # w=1 на паддинге → состояние не затухает
+            if w_raw:               # сырое W_RAW_PAD -> w = 1.0 внутри ядра
+                w = mx.where(m > 0, w, mx.array(W_RAW_PAD, dtype=w.dtype))
+            else:
+                w = w * m + (1.0 - m)   # w=1 на паддинге → состояние не затухает
             k_wkv = k_wkv * m       # обнуляет v·kᵀ
             b_wkv = b_wkv * m       # обнуляет sa·bᵀ
 
@@ -215,12 +229,12 @@ class RWKV_Tmix_x070(nn.Module):
             # инференса.
             if h_in is None:
                 h_in = mx.zeros((B, H, S, S), dtype=mx.float32)
-            out, h_out = wkv7_step(r, w, k_wkv, v, -kk, b_wkv, h_in)
+            out, h_out = wkv7_step(r, w, k_wkv, v, -kk, b_wkv, h_in, w_raw=w_raw)
         elif return_state or h_in is not None:
             out, h_out = wkv7(r, w, k_wkv, v, -kk, b_wkv, training=True,
-                              state=h_in, return_state=True)
+                              state=h_in, return_state=True, w_raw=w_raw)
         else:
-            out, h_out = wkv7(r, w, k_wkv, v, -kk, b_wkv, training=True)
+            out, h_out = wkv7(r, w, k_wkv, v, -kk, b_wkv, training=True, w_raw=w_raw)
 
         # ЕДИНСТВЕННАЯ точка, где fp32 из ядра входит в остаточный поток.
         # Приводится ВЫХОД, а не рекуррентность: h_out остаётся fp32 всегда,

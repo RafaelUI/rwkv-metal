@@ -15,7 +15,8 @@ import os
 
 import mlx.core as mx
 
-from .wkv7_checkpoint import make_wkv7_checkpoint, make_wkv7_checkpoint_with_state
+from .wkv7_checkpoint import (make_wkv7_checkpoint, make_wkv7_checkpoint_with_state,
+                              W_RAW_PAD)
 
 HEAD_SIZE = 64
 CHUNK     = 16
@@ -75,7 +76,13 @@ _ckpt_cache: dict = {}
 _ckpt_state_cache: dict = {}
 
 
-def _pad_to_chunk(r, w, k, v, a, b):
+def decay_from_raw(w_raw):
+    """w = exp(-e^-0.5 * sigmoid(raw)) в fp32 -- та же формула, что в x070 и в ядре
+    при w_raw=True. Для путей без ядра (шаг T == 1, инференс-ядро)."""
+    return mx.exp(-0.606531 * mx.sigmoid(w_raw.astype(mx.float32)))
+
+
+def _pad_to_chunk(r, w, k, v, a, b, w_pad=1.0):
     """Дополняет T до кратного CHUNK так, чтобы добавленные шаги были no-op.
 
     w=1, k=v=a=b=0  =>  h_next = 1*h + v*kᵀ + sa*bᵀ = h. Состояние на выходе
@@ -89,22 +96,25 @@ def _pad_to_chunk(r, w, k, v, a, b):
     def p(x, val=0.0):
         return mx.pad(x, [(0, 0), (0, pad), (0, 0), (0, 0)], constant_values=val)
 
-    return p(r), p(w, 1.0), p(k), p(v), p(a), p(b), T + pad
+    return p(r), p(w, w_pad), p(k), p(v), p(a), p(b), T + pad
 
 
-def wkv7_train(r, w, k, v, a, b):
+def wkv7_train(r, w, k, v, a, b, w_raw=False):
+    """w_raw=True: `w` -- сырое значение до активации, затухание считает ядро
+    (см. wkv7_checkpoint.W_RAW_PAD и заметку там)."""
     B, T, H, D = r.shape
-    r, w, k, v, a, b, T_pad = _pad_to_chunk(r, w, k, v, a, b)
+    r, w, k, v, a, b, T_pad = _pad_to_chunk(r, w, k, v, a, b,
+                                            W_RAW_PAD if w_raw else 1.0)
 
-    key = (B, T_pad, H, D)
+    key = (B, T_pad, H, D, bool(w_raw))
     if key not in _ckpt_cache:
-        _ckpt_cache[key] = make_wkv7_checkpoint(B, T_pad, H, D)
+        _ckpt_cache[key] = make_wkv7_checkpoint(B, T_pad, H, D, bool(w_raw))
 
     out = _ckpt_cache[key](r, w, k, v, a, b)
     return out[:, :T]
 
 
-def wkv7_train_with_state(r, w, k, v, a, b, h_in=None):
+def wkv7_train_with_state(r, w, k, v, a, b, h_in=None, w_raw=False):
     """Как wkv7_train, но с явным начальным состоянием и возвратом конечного.
 
     h_in: [B, H, D, D] или None (нулевое состояние).
@@ -116,17 +126,18 @@ def wkv7_train_with_state(r, w, k, v, a, b, h_in=None):
     B, T, H, D = r.shape
     if h_in is None:
         h_in = mx.zeros((B, H, D, D), dtype=mx.float32)
-    r, w, k, v, a, b, T_pad = _pad_to_chunk(r, w, k, v, a, b)
+    r, w, k, v, a, b, T_pad = _pad_to_chunk(r, w, k, v, a, b,
+                                            W_RAW_PAD if w_raw else 1.0)
 
-    key = (B, T_pad, H, D)
+    key = (B, T_pad, H, D, bool(w_raw))
     if key not in _ckpt_state_cache:
-        _ckpt_state_cache[key] = make_wkv7_checkpoint_with_state(B, T_pad, H, D)
+        _ckpt_state_cache[key] = make_wkv7_checkpoint_with_state(B, T_pad, H, D, bool(w_raw))
 
     out, h_out = _ckpt_state_cache[key](r, w, k, v, a, b, h_in)
     return out[:, :T], h_out
 
 
-def wkv7_step(r, w, k, v, a, b, h_in):
+def wkv7_step(r, w, k, v, a, b, h_in, w_raw=False):
     """Один шаг рекуррентности на чистых MLX-операциях (T == 1).
 
     Ядро-checkpoint требует T кратного CHUNK=16, то есть один токен стоил бы
@@ -137,6 +148,8 @@ def wkv7_step(r, w, k, v, a, b, h_in):
     r..b: [B, 1, H, D] (либо [B, H, D]). h_in: [B, H, D, D] (h[s, d]).
     Возвращает (out [B, 1, H, D], h_out [B, H, D, D]).
     """
+    if w_raw:
+        w = decay_from_raw(w)
     squeeze = (r.ndim == 4)
     if squeeze:
         r, w, k, v, a, b = (x[:, 0] for x in (r, w, k, v, a, b))
@@ -291,7 +304,9 @@ constant uint H_C         = {H};
     _infer_seq_cache[H] = kern
     return kern
 
-def wkv7_infer(r, w, k, v, a, b, h):
+def wkv7_infer(r, w, k, v, a, b, h, w_raw=False):
+    if w_raw:
+        w = decay_from_raw(w)
     B, T, H, D = r.shape
     assert D == HEAD_SIZE, f"HEAD_SIZE mismatch: got {D}, expected {HEAD_SIZE}"
     assert T >= 1, "T must be >= 1"
@@ -311,7 +326,7 @@ def wkv7_infer(r, w, k, v, a, b, h):
 
 # ─────────────────── Публичный API ──────────────────────────────────────────
 
-def wkv7(r, w, k, v, a, b, training=True, state=None, return_state=False):
+def wkv7(r, w, k, v, a, b, training=True, state=None, return_state=False, w_raw=False):
     """Единая точка входа.
 
     training=True, state=None, return_state=False  → (out, None), h0 = 0
@@ -319,7 +334,7 @@ def wkv7(r, w, k, v, a, b, training=True, state=None, return_state=False):
     training=False                                  → (out, h_out) на inference-ядре
     """
     if not training:
-        return wkv7_infer(r, w, k, v, a, b, state)
+        return wkv7_infer(r, w, k, v, a, b, state, w_raw=w_raw)
     if state is None and not return_state:
-        return wkv7_train(r, w, k, v, a, b), None
-    return wkv7_train_with_state(r, w, k, v, a, b, state)
+        return wkv7_train(r, w, k, v, a, b, w_raw=w_raw), None
+    return wkv7_train_with_state(r, w, k, v, a, b, state, w_raw=w_raw)
