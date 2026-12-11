@@ -246,7 +246,7 @@ def _head_backward(model, h, y, loss_chunk, weights):
         scale = mx.array(1.0 / (B * T), dtype=mx.float32)
     else:
         wts = weights.astype(mx.float32)
-        scale = 1.0 / mx.maximum(wts.sum(), 1e-9)
+        scale = 1.0 / mx.maximum(mx.abs(wts).sum(), 1e-9)
     step = loss_piece_positions(loss_chunk, B, T)
     total = mx.array(0.0, dtype=mx.float32)
     pieces = []
@@ -264,7 +264,7 @@ def _head_backward(model, h, y, loss_chunk, weights):
                                                reduction="sum").astype(mx.float32)
             ce = nn.losses.cross_entropy(logits.reshape(-1, V), targets,
                                          reduction="none").astype(mx.float32)
-            return (ce * wpiece).sum()
+            return _x070.weighted_token_loss(ce, wpiece)[0]
 
         value, g = mx.vjp(piece, [hn[:, lo:hi]], [scale])
         mx.eval(value[0], g[0])

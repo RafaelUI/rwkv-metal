@@ -157,3 +157,35 @@ def test_packed_with_attached_state():
     l1, g1 = _packed(m, pb)
     assert abs(l1 - l0) < 1e-5, (l1, l0)
     assert _grads_rel(g1, g0) < GTOL, _grads_rel(g1, g0)
+
+
+def test_negative_weights_unlikelihood():
+    """w < 0 -- |w| * p(цели): модель и путь по блокам считают одно и то же, и шаг
+    градиента понижает вероятность цели с отрицательным весом."""
+    import rwkv_metal as rk
+    from rwkv_metal.lora import sequential as seq
+    m = _model()
+    mx.random.seed(7)
+    m, _ = rk.add_lora(m, rank=4, alpha=8.0)
+    m.update(tree_map(lambda p: p + 0.01 * mx.random.normal(p.shape), m.trainable_parameters()))
+    mx.random.seed(9)
+    x = mx.random.randint(0, V, (2, 48)); y = mx.random.randint(0, V, (2, 48))
+    w = mx.where(mx.random.uniform(shape=(2, 48)) > 0.5, 1.0, -2.0)
+    l0, g0 = nn.value_and_grad(m, lambda mm: mm.loss(x, y, weights=w))(m)
+    l1, g1 = seq.value_and_grad(m, x, y, 40, weights=w)
+    mx.eval(l0, g0, l1, g1)
+    assert abs(l1.item() - l0.item()) < 1e-5, (l1.item(), l0.item())
+    assert _grads_rel(g1, g0) < GTOL, _grads_rel(g1, g0)
+    # шаг SGD: средняя p(цели) на отрицательных позициях падает
+    neg = (w < 0)
+
+    def p_neg(mm):
+        lp = mm(x) - mx.logsumexp(mm(x), axis=-1, keepdims=True)
+        pt = mx.exp(mx.take_along_axis(lp, y[..., None], axis=-1)[..., 0])
+        return (pt * neg).sum().item() / neg.sum().item()
+    before = p_neg(m)
+    from mlx.utils import tree_flatten, tree_unflatten
+    tp = dict(tree_flatten(m.trainable_parameters()))
+    gg = dict(tree_flatten(g0))
+    m.update(tree_unflatten([(k, tp[k] - 0.5 * gg[k]) for k in tp]))
+    assert p_neg(m) < before, (p_neg(m), before)

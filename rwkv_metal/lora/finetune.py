@@ -102,10 +102,23 @@ def quantize_base_model(model, bits: int = 4, group_size: int = 64,
 
 def _make_loss_fn(cfg: LoRAConfig):
     """Build the language-modeling loss (fp32 reduction for bf16/QLoRA models)."""
-    def loss_fn(model, x, y):
-        return model.loss(x, y).astype(mx.float32)
+    def loss_fn(model, x, y, **kw):
+        return model.loss(x, y, **kw).astype(mx.float32)
 
     return loss_fn
+
+
+def _unpack(batch):
+    """Пачка: (x, y), (x, y, weights) или упакованная (pretrain/packing.PackedBatch --
+    x, y, weights, mask, doc_start). Возвращает (x, y, kw) для loss / value_and_grad;
+    для (x, y) kw пуст и путь побитно прежний."""
+    if hasattr(batch, "doc_start"):
+        return batch.x, batch.y, dict(weights=batch.weights, mask=batch.mask,
+                                      doc_start=batch.doc_start)
+    if len(batch) == 3:
+        return batch[0], batch[1], dict(weights=batch[2])
+    x, y = batch
+    return x, y, {}
 
 
 def _lr_at(step: int, cfg: LoRAConfig) -> float:
@@ -121,7 +134,9 @@ def finetune(model, batches: Iterable[Tuple[mx.array, mx.array]], cfg: LoRAConfi
     Args:
         model:   an RWKV7 / RWKV7X070 already wrapped with add_lora(...). Only
                  the adapters should be trainable (add_lora freezes the base).
-        batches: iterable yielding (x, y) pairs of mx.array token ids [B, T].
+        batches: iterable yielding (x, y) pairs of mx.array token ids [B, T],
+                 or (x, y, weights [B, T]), or packed batches
+                 (rwkv_metal.pretrain.packing.pack_documents).
                  Provide enough items for `max_steps * grad_accum` micro-steps;
                  it's fine to cycle a small dataset.
         cfg:     LoRAConfig.
@@ -152,10 +167,11 @@ def finetune(model, batches: Iterable[Tuple[mx.array, mx.array]], cfg: LoRAConfi
     if cfg.sequential_backward and _seq.supported(model):
         model._grad_ckpt = False        # блоки пересчитывает сам обратный проход
 
-        def grad_fn(m, x, y):
+        def grad_fn(m, x, y, **kw):
             if cfg.t_chunk and cfg.t_chunk > 0:
-                return _seq.value_and_grad_tchunk(m, x, y, cfg.t_chunk, cfg.loss_chunk_tokens)
-            return _seq.value_and_grad(m, x, y, cfg.loss_chunk_tokens)
+                assert set(kw) <= {"weights"}, "t_chunk: упакованные пачки не поддержаны"
+                return _seq.value_and_grad_tchunk(m, x, y, cfg.t_chunk, cfg.loss_chunk_tokens, **kw)
+            return _seq.value_and_grad(m, x, y, cfg.loss_chunk_tokens, **kw)
 
     it = iter(batches)
 
@@ -178,20 +194,20 @@ def finetune(model, batches: Iterable[Tuple[mx.array, mx.array]], cfg: LoRAConfi
         opt.learning_rate = _lr_at(step, cfg)
 
         if cfg.grad_accum == 1:
-            x, y = next_batch()
-            loss, grads = grad_fn(model, x, y)
+            x, y, kw = _unpack(next_batch())
+            loss, grads = grad_fn(model, x, y, **kw)
             grads, norm = optim.clip_grad_norm(grads, max_norm=cfg.grad_clip)
             opt.update(model, grads)
             mx.eval(loss, model.state, opt.state)
             last_loss = loss.item()
         else:
             # Gradient accumulation — eval after each micro-step (avoid lazy blowup).
-            x0, y0 = next_batch()
-            total_loss, total_grads = grad_fn(model, x0, y0)
+            x0, y0, kw0 = _unpack(next_batch())
+            total_loss, total_grads = grad_fn(model, x0, y0, **kw0)
             mx.eval(total_loss, total_grads)
             for _ in range(1, cfg.grad_accum):
-                xi, yi = next_batch()
-                li, gi = grad_fn(model, xi, yi)
+                xi, yi, kwi = _unpack(next_batch())
+                li, gi = grad_fn(model, xi, yi, **kwi)
                 mx.eval(li, gi)
                 total_loss = total_loss + li
                 total_grads = _tree_add(total_grads, gi)

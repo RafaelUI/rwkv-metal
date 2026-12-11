@@ -117,6 +117,16 @@ def _token_shift(x, x_prev=None, doc_start=None):
     return prev
 
 
+def weighted_token_loss(ce, w):
+    """Взвешенный лосс по токенам: (сумма, нормировщик). w >= 0 -- w * CE; w < 0 --
+    мягкий unlikelihood |w| * p(цели) = |w| * exp(-CE) (штраф за вероятность цели,
+    как `weight < 0` в rwkv_lightning_cuda). Нормировщик -- sum |w|.
+    ce, w -- [N] fp32."""
+    w = w.astype(mx.float32)
+    term = mx.where(w >= 0, w * ce, -w * mx.exp(-ce))
+    return term.sum(), mx.abs(w).sum()
+
+
 def doc_reset_chunks(doc_start):
     """[B, T] флаги начала документа -> [B, T/16] флаги сброса кусков ядра WKV.
     Документы обязаны начинаться на границе куска (см. pack_documents)."""
@@ -447,7 +457,8 @@ class RWKV7X070(nn.Module):
 
     def loss(self, idx, targets, weights=None, mask=None, doc_start=None):
         """Средний CE. weights [B, T] (по выбору) -- вес лосса на токен:
-        sum(w * ce) / sum(w) (0 -- токен не учится: паддинг упаковки, промпт).
+        sum(w * ce) / sum(w) (0 -- токен не учится: паддинг упаковки, промпт);
+        отрицательный вес -- мягкий unlikelihood (weighted_token_loss).
         mask/doc_start -- см. body (упаковка документов)."""
         if weights is not None or mask is not None or doc_start is not None:
             logits = self(idx, mask=mask, doc_start=doc_start)
@@ -456,8 +467,8 @@ class RWKV7X070(nn.Module):
                                          reduction="none").astype(mx.float32)
             if weights is None:
                 return ce.mean()
-            wt = weights.reshape(B * T).astype(mx.float32)
-            return (ce * wt).sum() / mx.maximum(wt.sum(), 1e-9)
+            num, den = weighted_token_loss(ce, weights.reshape(B * T))
+            return num / mx.maximum(den, 1e-9)
         chunk = getattr(self, "_loss_chunk", None)
         if chunk:
             return self._loss_chunked(idx, targets, int(chunk))
