@@ -18,6 +18,9 @@ import rwkv_metal as rk
 from rwkv_metal.model import rwkv7_x070 as X
 from rwkv_metal.lora import LoRAConfig, finetune
 
+# Плечи переключаются флагом W_FP32, а он действует только без W_IN_KERNEL (умолчание с 0.5.0).
+X.W_IN_KERNEL = False
+
 p = argparse.ArgumentParser()
 p.add_argument("--path", required=True)
 p.add_argument("--data", required=True)

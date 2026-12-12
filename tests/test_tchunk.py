@@ -2,7 +2,7 @@
 (lora/sequential.value_and_grad_tchunk) = тот же путь целиком (value_and_grad).
 
 LoRA на всех слоях и на верхнем слое, кусок кратный 16 и нет (хвост), с весами
-лосса, state-tuning (state0: градиент по начальному состоянию), W_IN_KERNEL; fp32.
+лосса, state-tuning (state0: градиент по начальному состоянию), прежний путь без W_IN_KERNEL; fp32.
 Отрицательный контроль: куски без передачи состояния (carry=False) -- другие
 лосс и градиенты.
 
@@ -83,13 +83,14 @@ def test_tchunk_state_tuning():
     assert dl < 1e-6 and dg < GTOL, (dl, dg)
 
 
-def test_tchunk_w_in_kernel():
+def test_tchunk_rounded_w():
     m = _model()
-    X.W_IN_KERNEL = True
+    saved_wk = X.W_IN_KERNEL
+    X.W_IN_KERNEL = False     # прежний путь (w округляется к типу модели)
     try:
         dl, dg = _cmp(m, 32)
     finally:
-        X.W_IN_KERNEL = False
+        X.W_IN_KERNEL = saved_wk
     assert dl < 1e-6 and dg < GTOL, (dl, dg)
 
 

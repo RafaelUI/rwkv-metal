@@ -174,12 +174,13 @@ def _model(dtype):
 
 
 def _loss_grads(m, x, y, in_kernel, fp32):
+    saved = X.W_IN_KERNEL, X.W_FP32
     X.W_IN_KERNEL, X.W_FP32 = in_kernel, fp32
     try:
         l, g = nn.value_and_grad(m, lambda a, b: m.loss(a, b).astype(mx.float32))(x, y)
         mx.eval(l, g)
     finally:
-        X.W_IN_KERNEL, X.W_FP32 = False, False
+        X.W_IN_KERNEL, X.W_FP32 = saved
     return l.item(), dict(tree_flatten(g))
 
 
@@ -198,11 +199,12 @@ def test_model_in_kernel_matches_w_fp32():
             # отрицательный контроль: округление w к bf16 -- другие логиты (лосс в bf16
             # слишком груб, чтобы это показать), тогда как W_IN_KERNEL и W_FP32 совпадают
             def logits(in_kernel, fp32):
+                saved = X.W_IN_KERNEL, X.W_FP32
                 X.W_IN_KERNEL, X.W_FP32 = in_kernel, fp32
                 try:
                     out = m(x).astype(mx.float32); mx.eval(out); return out
                 finally:
-                    X.W_IN_KERNEL, X.W_FP32 = False, False
+                    X.W_IN_KERNEL, X.W_FP32 = saved
             lk, lf, lr = logits(True, False), logits(False, True), logits(False, False)
             assert _rel(lk, lf) < 1e-2, _rel(lk, lf)
             assert _rel(lr, lf) > 10 * _rel(lk, lf), (_rel(lr, lf), _rel(lk, lf))
@@ -219,6 +221,7 @@ def test_tmix_mask_and_step():
     h_in = mx.random.normal((B, 2, 64, 64)) * 0.1
 
     def run(in_kernel, **kw):
+        saved = X.W_IN_KERNEL, X.W_FP32
         X.W_IN_KERNEL, X.W_FP32 = in_kernel, not in_kernel
         try:
             res = tm(x if "xx" not in kw else kw.pop("xx"), vf if "vv" not in kw else kw.pop("vv"),
@@ -226,7 +229,7 @@ def test_tmix_mask_and_step():
             mx.eval(res)
             return res
         finally:
-            X.W_IN_KERNEL, X.W_FP32 = False, False
+            X.W_IN_KERNEL, X.W_FP32 = saved
 
     y1, _, h1 = run(True, mask=mask, h_in=h_in)
     y0, _, h0 = run(False, mask=mask, h_in=h_in)

@@ -6,7 +6,7 @@
   * nn.value_and_grad по всей модели (fp32), с grad_checkpoint и без;
   * LoRA, обратный проход по блокам (lora/sequential.py) -- с весами лосса;
   * подключённое начальное состояние (state0): каждый документ стартует с него;
-  * W_IN_KERNEL.
+  * прежний путь без W_IN_KERNEL (умолчание с 0.5.0 -- с ним).
 Отрицательный контроль: без doc_start (только маска) -- другие градиенты.
 
 Допуск градиентов 1e-3 (отн. к max|g| параметра) -- по замеренному полу: обычный
@@ -102,16 +102,17 @@ def test_packed_full_model_matches_separate():
     assert abs(ln - l0) > 1e-4 and _grads_rel(gn, g0) > 1e-2, (ln, l0)
 
 
-def test_packed_w_in_kernel():
+def test_packed_rounded_w():
     docs = _docs()
     pb = pack_documents(docs, T)
     m = _model()
-    X.W_IN_KERNEL = True
+    saved_wk = X.W_IN_KERNEL
+    X.W_IN_KERNEL = False     # прежний путь (w округляется к типу модели)
     try:
         l0, g0 = _separate(m, docs)
         l1, g1 = _packed(m, pb)
     finally:
-        X.W_IN_KERNEL = False
+        X.W_IN_KERNEL = saved_wk
     assert abs(l1 - l0) < 1e-5 and _grads_rel(g1, g0) < GTOL, (l1, l0, _grads_rel(g1, g0))
 
 

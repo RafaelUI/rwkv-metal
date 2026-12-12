@@ -44,6 +44,7 @@ def logp(m, capture=False):
     mx.eval(lp); return lp
 
 ref_dt = "float32" if not a.path.endswith(".rwkvq") else "fp32"
+X.W_IN_KERNEL = False   # сравнение -- через W_FP32, он действует только без W_IN_KERNEL
 X.W_FP32 = True
 ref = logp(load(ref_dt))
 m = load(a.dtype if not a.path.endswith(".rwkvq") else "fp16")
