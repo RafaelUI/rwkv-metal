@@ -233,6 +233,34 @@ loaded as bf16 and as fp32 gives one fingerprint. A dense model, its
 fingerprint of the base, not of adapters on top of it. SwiftRWKV computes the
 same value, so files move between the two libraries.
 
+## Official state files (RWKV-PEFT)
+
+```python
+from rwkv_metal.model.initial_state import attach_state, attached_state
+from rwkv_metal.model.official_state import save_official_state, load_official_state
+
+save_official_state("task.pth", attached_state(model))   # blocks.N.att.time_state, bf16
+state = load_official_state("rwkv-peft-state.pth", model)
+attach_state(model, state)
+```
+
+The official file holds one `[H, S, S]` tensor per layer, `blocks.N.att.time_state`,
+in the layout `[head, value, key]` — the same as `RWKVState.wkv`, so nothing is
+transposed (checked against the official recurrence and against
+rwkv_lightning_cuda's loader; `tests/test_official_state.py`, which also has
+`torch.load(weights_only=True)` read our file). Torch is not needed to read or
+write it. The format carries no token shifts: loading gives zero shifts, and
+saving a state with non-zero shifts (a folded prompt) refuses unless
+`allow_drop_shifts=True`. It carries no base fingerprint either — check the
+base yourself.
+
+**Train with the default decay precision.** Since 0.5.0 the decay `w` is
+computed in fp32 inside the kernel, like the official runtimes. Measured on
+World 0.1B (3 seeds, held-out windows of 2048): a state trained this way is
+0.0011 better than with the old bf16-rounded `w` (state-tuning gains 0.026 on
+this data), and a state trained one way loses up to 0.0022 when run the
+other way.
+
 ## Not done
 
 - No per-text switch of the attached state (a query-only state, as in

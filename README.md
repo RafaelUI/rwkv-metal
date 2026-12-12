@@ -169,7 +169,24 @@ attach_state(model, state)                                  # every pass starts 
 
 See **[docs/state-tuning.md](docs/state-tuning.md)** — attaching and prompt
 caches, the file and the fingerprint, the learning rate (the often-quoted
-1 -> 0.01 destroys the model; 3e-4 is measured), embeddings, cost.
+1 -> 0.01 destroys the model; 3e-4 is measured), embeddings, cost, and the
+official RWKV-PEFT state format (`blocks.N.att.time_state`, read and written
+without torch).
+
+### Packed batches and long sequences
+
+```python
+from rwkv_metal.pretrain.packing import pack_documents
+
+batch = pack_documents(docs, T=1024)          # documents share rows, no right padding
+finetune(model, [batch], LoRAConfig(max_steps=100))
+finetune(model, long_batches, LoRAConfig(t_chunk=512))   # T 8192 on 1.5B: 7.9 -> 6.1 GB
+```
+
+Packing restarts the state at each document (exactly equal to separate runs)
+and gave ×1.5–2 real tokens per second on ragged data; per-token loss weights,
+segment JSONL and a soft unlikelihood term come with it. See
+[docs/lora.md](docs/lora.md).
 
 ---
 
@@ -181,11 +198,14 @@ rwkv_metal/
 │                 stateful variants + a pure-Python reference for correctness
 ├── model/        RWKV7 (from-scratch) and RWKV7X070 (official x070 weights),
 │                 RWKVState, pluggable initial states and state files,
+│                 official time_state .pth import/export,
 │                 torch-free .pth loader / converter
-├── pretrain/     PretrainConfig, presets, dataset loaders, training loop, CLI
+├── pretrain/     PretrainConfig, presets, dataset loaders, training loop, CLI,
+│                 document packing
 ├── lora/         LoRA/QLoRA engine, high-level finetune(), QLoRA helpers,
 │                 .rwkvq bases, top-layer training, state-tuning,
-│                 backward block by block
+│                 backward block by block (optionally in chunks of T),
+│                 segment JSONL
 ├── embedding/    pooling head, contrastive losses, curriculum trainer, GradCache
 ├── reranker/     cross-encoder head over the state, state cache, inference API
 └── tokenizer/    RWKV World tokenizer (65536-token vocab)
@@ -238,6 +258,11 @@ Three entry points, all sharing the same kernels:
 | `wkv7_train(r,w,k,v,a,b)` | training, zero initial state |
 | `wkv7_train_with_state(..., h_in)` | training/inference with an explicit state, differentiable **through** `h_in` |
 | `wkv7_step(..., h_in)` | one token, plain MLX ops — the kernel needs `T` divisible by 16, so a single token would otherwise cost sixteen |
+
+`w_raw=True` passes the decay before its activation; the kernel computes
+`w = exp(-e^-0.5 · sigmoid(raw))` and its gradient in fp32 (the model does
+this by default since 0.5.0). `doc_reset=[B, T/16]` restarts the state from
+`h_in` at the marked chunks — documents packed into one row.
 
 ---
 

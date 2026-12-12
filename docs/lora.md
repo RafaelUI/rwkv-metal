@@ -383,6 +383,7 @@ cfg = LoRAConfig(
     # Memory recipe
     grad_checkpoint = True,  # per-block nn.utils.checkpoint (big RAM + speed win)
     cache_limit_gb  = 1.5,   # mx.set_cache_limit; <=0 disables
+    t_chunk         = 0,     # >0: each block runs T in chunks, state passed between them
 
     # Logging / checkpoints
     log_every    = 10,
@@ -394,13 +395,71 @@ result = finetune(model, batches, cfg, on_step=None)
 # result -> {"final_loss": ..., "steps": ..., "adapter_path": ...}
 ```
 
-`batches` is any iterable yielding `(x, y)` token-id arrays of shape `[B, T]`.
-It is automatically cycled, so a small dataset is fine. The effective batch is
-`B × grad_accum`.
+`batches` is any iterable yielding `(x, y)` token-id arrays of shape `[B, T]`,
+`(x, y, weights)` with a per-token loss weight `[B, T]`, or packed batches from
+`pack_documents` (below). It is automatically cycled, so a small dataset is
+fine. The effective batch is `B × grad_accum`.
 
 `on_step(step, loss, peak_gb)` is an optional callback for custom logging.
 
 `finetune()` saves only the adapters (small `.safetensors`), not the base.
+
+---
+
+## Packed batches, loss weights, segments
+
+Documents of different lengths can share a row instead of being right-padded
+to the longest one. Each document starts on a 16-token boundary (the kernel's
+chunk); at its first token the WKV state and both token shifts restart (from
+zeros, or from an attached `state0`), so a packed row gives exactly what
+separate runs of its documents give (`tests/test_wkv_docs.py`: bitwise).
+
+```python
+from rwkv_metal.pretrain.packing import pack_documents
+from rwkv_metal.lora.segments import load_segments_jsonl
+
+tok = rk.WorldTokenizer()
+docs, weights = load_segments_jsonl("sft.jsonl", tok.encode, max_tokens=1025)
+batches = [pack_documents(docs[i:i + 64], T=1024, weights=weights[i:i + 64])
+           for i in range(0, len(docs), 64)]
+finetune(model, batches, cfg)
+```
+
+`sft.jsonl` lines look like
+`{"segments": [{"text": "Q: ...", "train": false}, {"text": "A: ...", "weight": 1.0}], "end_target": 0}`:
+the weight of target *t* is the weight of the segment that holds token *t + 1*
+(0 when `train` is false), and `end_target` appends that token as a final
+target. A negative weight is a soft unlikelihood term, `|w| · p(target)`; the
+loss is `Σ term / Σ |w|`. `model.loss(x, y, weights=, mask=, doc_start=)` and
+`sequential.value_and_grad(...)` take the same arguments.
+
+Measured (LoRA r16 on World 0.1B, block-by-block backward, 64 documents with
+log-normal lengths, T 1024, 4 rows or 4 documents per step): median length 250
+— row fill 0.50 → 0.96, real tokens per second **×1.97**; median 600 —
+0.65 → 0.96, **×1.47**; peak memory the same (~3.1 GB).
+
+Not supported yet: packing with `t_chunk`, packing in the embedding and
+reranker trainers.
+
+## Long sequences: `t_chunk`
+
+The block-by-block backward keeps one block's activations alive — for the
+whole length T. With `t_chunk=N` each block runs T in chunks of N: the forward
+pass records the block input and the state entering each chunk (WKV + both
+shifts), the backward pass walks chunks right to left and hands the state
+cotangent to the previous chunk. The gradient is the same (fp32 test: loss
+bitwise, gradients within the batching noise floor; on a 1.5B base with bf16
+adapters, one extra bf16 rounding per chunk).
+
+QLoRA on the 1.5B `compression` base, LoRA on the top half, B 1:
+
+| T | whole | `t_chunk=1024` | `t_chunk=512` |
+|---|---|---|---|
+| 4096 | 5.84 GB, 17.6 s | 5.19 GB, 18.4 s | **4.85 GB**, 18.6 s |
+| 8192 | 7.86 GB, 36.3 s | 6.52 GB, 36.8 s | **6.10 GB**, 38.4 s |
+
+Memory still grows with T: block inputs for the whole length stay alive.
+`StateTuneConfig.t_chunk` does the same for state-tuning.
 
 ---
 

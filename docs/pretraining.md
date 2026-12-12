@@ -283,6 +283,13 @@ parts always run in fp32 regardless of this setting:
 - the loss / cross-entropy reduction,
 - the WKV-7 recurrence inside the Metal kernel.
 
+- the decay `w = exp(-e^-0.5 · sigmoid(raw))`: since 0.5.0 the kernel receives
+  the raw value and computes `w` (and its gradient) in fp32 itself, as the
+  official kernel does. Before 0.5.0 `w` was rounded to the model dtype first,
+  and in bf16 ~40% of the values became exactly 1.0 (slow channels stopped
+  forgetting). `rwkv7_x070.W_IN_KERNEL = False` (or `RWKV_W_IN_KERNEL=0`)
+  restores the old path. Same speed and memory either way.
+
 So the accuracy loss from bf16 weights is tiny in practice (on small models the
 loss difference vs fp32 is well under 0.001%), while you get smaller weight
 files and a speed bump.

@@ -1,8 +1,26 @@
 # Changelog
 
-## 0.4.2
+## 0.5.0
+
+0.4.2 was prepared but never released; its changes (MLX 0.32.5 and the items
+below `loss_chunk_tokens`) ship here.
 
 ### Changed
+
+- **The decay `w` is computed in fp32 inside the WKV kernel** (`rwkv7_x070.W_IN_KERNEL`,
+  default on). The kernel receives the raw value `w0 + B(tanh(A(x)))` and computes
+  `w = exp(-e^-0.5 · sigmoid(raw))` and its gradient itself, as the official
+  kernel and rwkv_lightning_cuda do. Before, `w` was rounded to the model dtype
+  first: in bf16 about 40% of the values became exactly 1.0. Measured on World
+  0.1B, 3 seeds, held-out windows of 2048: a LoRA adapter shows no difference when
+  trained and evaluated the same way, but loses 0.002 nats when trained one way
+  and run the other (old adapters on fp32 runtimes, new ones on old code);
+  state-tuning gets 0.0011 better. Speed and memory are the same (within 2% and
+  ±100 MB on every benchmark). **Numbers change**: outputs move by the bf16
+  rounding of `w` (logit KL to fp32 on World 0.1B at T 2048: 2.1e-3 → 4.9e-5).
+  `RWKV_W_IN_KERNEL=0` or `W_IN_KERNEL = False` restores the old path. The
+  forward pass is bitwise equal to computing `w` in fp32 with MLX ops
+  (`tests/test_wkv_w_raw.py`).
 
 - **Requires MLX 0.32.5** (`mlx>=0.32.5`, was `>=0.31`). 0.32.5 fixed the
   scheduling of `mx.checkpoint` recomputation (ml-explore/mlx #4907): before
@@ -23,6 +41,32 @@
 
 ### Added
 
+- **Packed documents** (`rwkv_metal.pretrain.packing.pack_documents`): documents
+  share a row, each starting on a 16-token chunk boundary; the kernel restarts the
+  WKV state at marked chunks (`doc_reset`, forward and both backward kernels) and
+  the model restarts both token shifts (`body/loss/__call__(…, mask, doc_start)`).
+  A packed row equals separate runs of its documents bitwise. LoRA on World 0.1B
+  with ragged documents: ×1.97 / ×1.47 real tokens per second at median length
+  250 / 600, same memory.
+- **Per-token loss weights**: `model.loss(x, y, weights=)`,
+  `sequential.value_and_grad(..., weights=)`, `finetune` accepts `(x, y, weights)`
+  and packed batches. A negative weight is a soft unlikelihood term
+  `|w| · p(target)`. `rwkv_metal.lora.segments` reads JSONL with
+  `{"segments": [{"text", "train", "weight"}], "end_target"}`.
+- **`LoRAConfig.t_chunk` / `StateTuneConfig.t_chunk`**
+  (`sequential.value_and_grad_tchunk`): the block-by-block backward runs each
+  block over T in chunks and passes the state (WKV + shifts) and its cotangent
+  between them. QLoRA on 1.5B at T 8192: 7.86 → 6.10 GB with chunks of 512,
+  6% slower.
+- **Official state files**: `rwkv_metal.model.official_state.save_official_state` /
+  `load_official_state` — `blocks.N.att.time_state` `.pth` (RWKV-PEFT), bf16 or
+  fp32, without torch; `torch.load(weights_only=True)` reads the written file.
+- `wkv7_checkpoint.NATIVE_INPUTS` (off): kernel inputs in their own dtype instead
+  of fp32 copies. Bitwise identical, no measurable gain — kept off.
+- Gates: `test_wkv_w_raw`, `test_wkv_docs`, `test_pack_model`, `test_tchunk`,
+  `test_segments`, `test_official_state`. Experiments: `ab_wfp32_train.py`,
+  `ab_wfp32_pretrain.py`, `ab_wfp32_report.py`, `bench_w_in_kernel.sh`,
+  `bench_packing.py`, `probe_ffn_sparsity.py`, `check_tchunk_15b.py`.
 - **`PretrainConfig.loss_chunk_tokens`** (off by default): head and loss in
   pieces of N positions, each an `nn.utils.checkpoint` over the head, so only
   the head input stays alive between forward and backward. Gradients match the

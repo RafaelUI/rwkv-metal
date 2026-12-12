@@ -466,3 +466,20 @@ experiments/bench_w_in_kernel.sh OUT.txt 3 "base wk nat wknat" -- experiments/be
 /usr/bin/time -l $P experiments/bench_qlora_rwkvq.py --mode seq --T 8192 --t_chunk 512 --steps 3 --text
 $P experiments/probe_ffn_sparsity.py --path ~/Develop/tests/rwkv7-g1l-1.5b-ctx34304.rwkvq --windows 2
 ```
+
+## 12.12 днём: решения владельца и выпуск 0.5.0
+
+- **`W_IN_KERNEL` включён по умолчанию** (`361d4be`); прежний путь — `RWKV_W_IN_KERNEL=0` или
+  `W_IN_KERNEL = False` (тогда снова действует `W_FP32`). Гейты с новым умолчанием — те же 30
+  зелёных и 7 красных (отсутствующие файлы). Тесты флаги сохраняют и восстанавливают; проверки
+  упаковки и кусков по T, бывшие «с W_IN_KERNEL», теперь покрывают прежний путь (округлённый w).
+  Эксперименты `ab_wfp32_train.py`, `probe_w_precision.py`, `bench_w_in_kernel.sh` задают плечи явно.
+- **Перенос в SwiftRWKV — отдельной сессией** (промт — `~/Develop/SwiftRWKV/NEXT_SESSION_PROMPT.md`).
+  До переноса эталоны паритета SwiftRWKV снимать скриптами rwkv-metal с `RWKV_W_IN_KERNEL=0`.
+- **`NATIVE_INPUTS` оставлен выключенным** (правило проекта: выигрыша нет — флаг выключен;
+  побитно то же, `test_native_inputs_bitwise` его держит).
+- Версия **0.5.0** (0.4.2 не выпускалась и входит в 0.5.0): pyproject, `__version__`, CHANGELOG;
+  документация — README (упаковка, `t_chunk`, официальный state, `w_raw` / `doc_reset` ядра),
+  `docs/lora.md` (упакованные пачки, веса, сегменты, `t_chunk`), `docs/state-tuning.md`
+  (официальные файлы состояния, точность w), `docs/pretraining.md` (w в fp32 в ядре). Колесо
+  собирается, новые модули в нём.
