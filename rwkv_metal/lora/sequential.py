@@ -452,11 +452,13 @@ def value_and_grad_tchunk(model, x: mx.array, y: mx.array, t_chunk: int,
                 i += 3
             else:
                 dstate = None
-            gk = g[i:]
-            pg = list(gk) if pg is None else [a + b for a, b in zip(pg, gk)]
+            # сумма по кускам -- в fp32, к типу параметра один раз в конце: у bf16-адаптеров
+            # каждое сложение в bf16 добавляло бы округление (шаг 2^-8) на кусок
+            gk = [a.astype(mx.float32) for a in g[i:]]
+            pg = gk if pg is None else [a + b for a, b in zip(pg, gk)]
             mx.eval(ready, pg)
-        for k, gsum in zip(ks, pg or []):
-            _add(grads, f"blocks.{l}.{k}", gsum)
+        for k, gsum, v in zip(ks, pg or [], values):
+            _add(grads, f"blocks.{l}.{k}", gsum.astype(v.dtype))
         if need_input:
             dx = mx.concatenate(dx_chunks, axis=1) if NC > 1 else dx_chunks[0]
             if has_v:
