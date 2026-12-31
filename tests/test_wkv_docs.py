@@ -146,6 +146,9 @@ def test_negative_control_without_reset():
 
 
 def test_mutation_gradient_leaks_across_documents():
+    # мутация правит обратные ядра v1/v2 (_docs_bwd); у v3 -- своя (tests/test_wkv_v3.py)
+    old_v3 = CK.V3
+    CK.V3 = False
     orig = CK._docs_bwd
 
     def leaky(src, row, base, idx):
@@ -160,5 +163,6 @@ def test_mutation_gradient_leaks_across_documents():
         assert e["dh_in"] > 1e-3 or max(e["d" + n] for n in "rwkvab") > 1e-3, e
     finally:
         CK._docs_bwd = orig
+        CK.V3 = old_v3
         for c in (CK._bwd_cache, CK._bwd2_cache, K._ckpt_state_cache):
             c.clear()

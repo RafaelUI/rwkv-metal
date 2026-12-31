@@ -260,8 +260,10 @@ def _head_backward(model, h, y, loss_chunk, weights):
             logits = _x070.dense(model.head, hc)
             V = logits.shape[-1]
             if wpiece is None:
+                # сумма -- в fp32 (30.12): reduction="sum" в типе логитов складывал CE в bf16
+                # и округлял ЗНАЧЕНИЕ лосса; градиент от этого не зависит
                 return nn.losses.cross_entropy(logits.reshape(-1, V), targets,
-                                               reduction="sum").astype(mx.float32)
+                                               reduction="none").astype(mx.float32).sum()
             ce = nn.losses.cross_entropy(logits.reshape(-1, V), targets,
                                          reduction="none").astype(mx.float32)
             return _x070.weighted_token_loss(ce, wpiece)[0]

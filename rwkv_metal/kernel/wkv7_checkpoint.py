@@ -536,6 +536,254 @@ __DA__
     return kern
 
 
+# ── v3 (29.12.2026): строку/столбец состояния делят P соседних потоков ─────────
+# ЧТО МЕНЯЕТСЯ. Схема v2 (транспонированное состояние) сохранена, но столбец i
+# теперь держат P соседних потоков одной SIMD-группы: каждый -- 64/P элементов
+# stT/dst/dstT вместо 64. Скалярные произведения -- частичная сумма плюс
+# simd_shuffle_xor по P линиям (без threadgroup-памяти и барьеров). Прямое
+# ядро -- так же по строке h_row.
+#
+# ПОЧЕМУ. v2 держит на поток три массива по 64 float. Замер (opt2912/wkv_scale.py,
+# H=4, T=512): fwd+bwd насыщается уже на 32 группах (B=8) -- время на
+# последовательность дальше не падает (1.44 мс/слой против 0.22 у прямого) --
+# ядро упирается в регистры, а не в работу. С P=4 (16 float на массив):
+# fwd+bwd B16/T512/H4 23.3 -> 10.6 мс, B1/T512/H32 9.8 -> 6.0, B4/T2048/H4 25.3 -> 14.2;
+# шаг pretrain 12x256 B16 T512: 932 -> 761 мс, лосс тот же до 5 знака.
+# Прямое ядро на насыщенной сетке (B*H >= 64) от разделения не выигрывает
+# (P=4 -- даже хуже), на малой -- да (B1/H32 2.5 -> 2.0 мс, B4/T2048/H4 7.3 -> 4.4):
+# отсюда правило V3_FWD_P при B*H <= V3_FWD_MAX_TG, иначе прежнее прямое ядро.
+#
+# ЧИСЛА. Меняется только порядок сложения: расхождение с v2 ~2.5e-7
+# относительно максимума, ошибка против эталона (autograd по einsum) та же, что
+# у v2 (гейт tests/test_wkv_v3.py).
+#
+# УМОЛЧАНИЕ ВКЛЮЧЕНО 30.12 решением владельца. Проверено: гейт tests/test_wkv_v3.py (с
+# мутациями), A/B pretrain 12x256 (3 сида, 1500 шагов): v3 - v2 = +0.000 [-0.001; +0.002];
+# шаг pretrain 0.83-0.92 от прежнего на шести формах (opt2912/speed_matrix.py).
+# Прежние ядра: WKV_V3=0 или ck.V3 = False (флаг читается на каждый вызов -- A/B в одном процессе).
+V3 = os.environ.get("WKV_V3", "1") != "0"
+V3_BWD_P = 4
+V3_FWD_P = 2
+V3_FWD_MAX_TG = 32
+_bwd3_cache: dict = {}
+_fwd3_cache: dict = {}
+
+
+def _xor_reduce(x, P):
+    """x += simd_shuffle_xor(x, o) по o = P/2 .. 1: после -- сумма P линий у каждой."""
+    return "".join(f"\n            {x} += simd_shuffle_xor({x}, {o}u);"
+                   for o in [P >> s for s in range(1, P.bit_length())])
+
+
+def _hdr_v3(H, T, P):
+    return f"""
+constant uint HEAD_SIZE_C = {HEAD_SIZE};
+constant uint T_C         = {T};
+constant uint CHUNK_C     = {CHUNK};
+constant uint N_CHUNKS_C  = {T // CHUNK};
+constant uint H_C         = {H};
+constant uint P_C         = {P};
+constant uint JN_C        = {HEAD_SIZE // P};
+"""
+
+
+def _get_ckpt_fwd_v3(H: int, T: int, P: int, w_raw: bool = False, docs: bool = False):
+    key = (H, T, P, w_raw, docs)
+    if key in _fwd3_cache: return _fwd3_cache[key]
+    assert P in (2, 4, 8, 16), P
+    red = lambda x: _xor_reduce(x, P)
+    wl = "w_sh[dv]=wkv_decay((float)w[base+dv]);" if w_raw else "w_sh[dv]=w[base+dv];"
+    reset = ("""
+        if (c > 0 && reset[bi*N_CHUNKS_C + c] != 0)
+            for (uint jj=0; jj<JN_C; jj++) h_row[jj] = h_in[hb+jj];""" if docs else "")
+    src = r"""
+    // поток tid: строка dv = tid / P_C, её часть j0..j0+JN_C-1 (q = tid % P_C)
+    uint tid = thread_position_in_threadgroup.x;
+    uint dv  = tid / P_C, q = tid % P_C;
+    uint j0  = q * JN_C;
+    uint bhi = threadgroup_position_in_grid.x;
+    uint bi  = bhi / H_C, hi = bhi % H_C;
+    threadgroup float a_sh[HEAD_SIZE_C], w_sh[HEAD_SIZE_C], k_sh[HEAD_SIZE_C];
+    threadgroup float b_sh[HEAD_SIZE_C], r_sh[HEAD_SIZE_C];
+    float h_row[JN_C];
+    uint hb = (bi*H_C+hi)*HEAD_SIZE_C*HEAD_SIZE_C + dv*HEAD_SIZE_C + j0;
+    for (uint jj=0; jj<JN_C; jj++) h_row[jj] = h_in[hb+jj];
+    for (uint c=0; c<N_CHUNKS_C; c++) {__RESET__
+        for (uint t=0; t<CHUNK_C; t++) {
+            uint base = ((bi*T_C + c*CHUNK_C + t)*H_C + hi)*HEAD_SIZE_C;
+            if (q == 0) {
+                a_sh[dv]=a[base+dv]; __WL__ k_sh[dv]=k[base+dv];
+                b_sh[dv]=b[base+dv]; r_sh[dv]=r[base+dv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float s0=0.0f, s1=0.0f;
+            for (uint jj=0; jj<JN_C; jj+=2) {
+                s0 += h_row[jj]*a_sh[j0+jj]; s1 += h_row[jj+1]*a_sh[j0+jj+1];
+            }
+            float sa = s0 + s1;__REDSA__
+            float vv = v[base+dv];
+            for (uint jj=0; jj<JN_C; jj++)
+                h_row[jj] = w_sh[j0+jj]*h_row[jj] + vv*k_sh[j0+jj] + sa*b_sh[j0+jj];
+            float y0=0.0f, y1=0.0f;
+            for (uint jj=0; jj<JN_C; jj+=2) {
+                y0 += h_row[jj]*r_sh[j0+jj]; y1 += h_row[jj+1]*r_sh[j0+jj+1];
+            }
+            float y = y0 + y1;__REDY__
+            if (q == 0) { sa_out[base+dv] = sa; out[base+dv] = y; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint ckb = ((bi*H_C+hi)*N_CHUNKS_C + c)*HEAD_SIZE_C*HEAD_SIZE_C + dv*HEAD_SIZE_C + j0;
+        for (uint jj=0; jj<JN_C; jj++) h_checkpoints[ckb+jj] = h_row[jj];
+    }
+    for (uint jj=0; jj<JN_C; jj++) h_out[hb+jj] = h_row[jj];
+"""
+    src = (src.replace("__RESET__", reset).replace("__WL__", wl)
+              .replace("__REDSA__", red("sa")).replace("__REDY__", red("y")))
+    hdr = _hdr_v3(H, T, P) + (_W_HELPERS if w_raw else "")
+    kern = mx.fast.metal_kernel(
+        name=f"wkv7_ckpt_fwd3_H{H}_T{T}_P{P}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        input_names=["r","w","k","v","a","b","h_in"] + (["reset"] if docs else []),
+        output_names=["out","h_out","sa_out","h_checkpoints"],
+        header=hdr, source=src,
+    )
+    _fwd3_cache[key] = kern
+    return kern
+
+
+def _docs_bwd_v3():
+    """Граница документа в обратном ядре v3: градиент по состоянию в начале куска -> dh_in
+    (+=, выход обнулён init_value), дальше влево -- ноль (обе копии, dst и dstT)."""
+    return """
+        if (c > 0 && reset[bidx*N_CHUNKS_C + (uint)c] != 0) {
+            for (uint jj=0; jj<JN_C; jj++) {
+                dh_in_out[hrow + j0 + jj] += dst[jj]; dst[jj] = 0.0f; dstT[jj] = 0.0f;
+            }
+        }"""
+
+
+# множитель цепного правила d w / d raw = -0.606531 * w * s * (1 - s) -- тот же, что в
+# _W_RAW_LOAD у v2; здесь из w_sh / wraw_sh, которые пишет линия q == 0
+_V3_DW_FACTOR = "(-0.606531f * w_sh[i] * (wkv_sig(wraw_sh[i]) * (1.0f - wkv_sig(wraw_sh[i]))))"
+
+
+def _get_ckpt_bwd_v3(H: int, T: int, P: int, w_raw: bool = False, docs: bool = False):
+    key = (H, T, P, w_raw, docs)
+    if key in _bwd3_cache: return _bwd3_cache[key]
+    assert P in (2, 4, 8, 16), P
+    red = lambda x: _xor_reduce(x, P)
+
+    def dot(dst, ea, eb):
+        return (f"            float {dst};\n"
+                f"            {{ float _a0=0.0f, _a1=0.0f;\n"
+                f"              for (uint jj=0; jj<JN_C; jj+=2) {{\n"
+                f"                  _a0 += {ea.format(jj='jj')}*{eb.format(j='j0+jj')};\n"
+                f"                  _a1 += {ea.format(jj='jj+1')}*{eb.format(j='j0+jj+1')}; }}\n"
+                f"              {dst} = _a0 + _a1; }}" + red(dst))
+
+    # сырое затухание: w и множитель цепного правила -- как в v2 (_W_RAW_LOAD), но
+    # w_sh пишет линия q == 0, а wfac нужен ей же при записи dw
+    wl = ("wraw_sh[i] = (float)w[base+i]; w_sh[i] = wkv_decay(wraw_sh[i]);" if w_raw
+          else "w_sh[i]=w[base+i];")
+    dw = f"dw * {_V3_DW_FACTOR}" if w_raw else "dw"
+    reset = _docs_bwd_v3() if docs else ""
+    fin = "+=" if docs else "="
+    src = r"""
+    // поток tid: столбец i = tid / P_C, его часть j0..j0+JN_C-1 (q = tid % P_C)
+    uint tid  = thread_position_in_threadgroup.x;
+    uint i    = tid / P_C, q = tid % P_C;
+    uint j0   = q * JN_C;
+    uint bhi  = threadgroup_position_in_grid.x;
+    uint bidx = bhi / H_C, hi = bhi % H_C;
+
+    threadgroup float r_sh[HEAD_SIZE_C], w_sh[HEAD_SIZE_C], k_sh[HEAD_SIZE_C];
+    threadgroup float v_sh[HEAD_SIZE_C], a_sh[HEAD_SIZE_C], b_sh[HEAD_SIZE_C];
+    threadgroup float dy_sh[HEAD_SIZE_C], sa_sh[HEAD_SIZE_C], dsb_sh[HEAD_SIZE_C];
+    threadgroup float wraw_sh[HEAD_SIZE_C];
+
+    // stT[jj] = h[j0+jj][i], dst[jj] = dS[i][j0+jj], dstT[jj] = dS[j0+jj][i]
+    float stT[JN_C], dst[JN_C], dstT[JN_C];
+    uint hbase = (bidx*H_C+hi)*HEAD_SIZE_C*HEAD_SIZE_C;
+    uint hrow  = hbase + i*HEAD_SIZE_C;
+    for (uint jj=0; jj<JN_C; jj++) {
+        dst[jj]  = d_h_out[hrow + j0 + jj];
+        dstT[jj] = d_h_out[hbase + (j0+jj)*HEAD_SIZE_C + i];
+    }
+    for (int c=(int)N_CHUNKS_C-1; c>=0; c--) {
+        uint ckb = ((bidx*H_C+hi)*N_CHUNKS_C+(uint)c)*HEAD_SIZE_C*HEAD_SIZE_C;
+        for (uint jj=0; jj<JN_C; jj++) stT[jj] = h_ckpts[ckb + (j0+jj)*HEAD_SIZE_C + i];
+        for (int t=(int)CHUNK_C-1; t>=0; t--) {
+            uint base = ((bidx*T_C+(uint)c*CHUNK_C+(uint)t)*H_C+hi)*HEAD_SIZE_C;
+            if (q == 0) {
+                r_sh[i]=r[base+i]; __WL__ k_sh[i]=k[base+i];
+                v_sh[i]=v[base+i]; a_sh[i]=a[base+i]; b_sh[i]=b[base+i];
+                dy_sh[i]=d_out[base+i]; sa_sh[i]=sa_fwd[base+i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float ri=r_sh[i], wi=w_sh[i], ki=k_sh[i], ai=a_sh[i], bb=b_sh[i], dyi=dy_sh[i];
+
+            // dr[i] = sum_j h[j][i]*dy[j] -- состояние ДО реконструкции
+__DR__
+            if (q == 0) dr_out[base+i] = dr;
+
+            float iwi = 1.0f/wi;
+            for (uint jj=0; jj<JN_C; jj++) {
+                uint j = j0 + jj;
+                stT[jj]   = (stT[jj] - v_sh[j]*ki - sa_sh[j]*bb) * iwi;
+                dst[jj]  += dyi*r_sh[j];
+                dstT[jj] += ri*dy_sh[j];
+            }
+            float dw0=0.0f,dw1=0.0f, dkv0=0.0f,dkv1=0.0f, dvv0=0.0f,dvv1=0.0f;
+            float db0=0.0f,db1=0.0f, dsb0=0.0f,dsb1=0.0f;
+            for (uint jj=0; jj<JN_C; jj+=2) {
+                uint j = j0 + jj;
+                float tA=dstT[jj], tB=dstT[jj+1], sA=stT[jj], sB=stT[jj+1];
+                float uA=dst[jj],  uB=dst[jj+1];
+                dw0  += tA*sA;         dw1  += tB*sB;
+                dkv0 += tA*v_sh[j];    dkv1 += tB*v_sh[j+1];
+                db0  += tA*sa_sh[j];   db1  += tB*sa_sh[j+1];
+                dvv0 += uA*k_sh[j];    dvv1 += uB*k_sh[j+1];
+                dsb0 += uA*b_sh[j];    dsb1 += uB*b_sh[j+1];
+            }
+            float dw=dw0+dw1, dkv=dkv0+dkv1, dvv=dvv0+dvv1, db=db0+db1, dsb=dsb0+dsb1;__RED5__
+            if (q == 0) {
+                dw_out[base+i] = __DW__;
+                dk_out[base+i] = dkv; dv_out[base+i] = dvv; db_out[base+i] = db;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (q == 0) dsb_sh[i] = dsb;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // da[i] = sum_j h_prev[j][i]*dSb[j]
+__DA__
+            if (q == 0) da_out[base+i] = da;
+
+            for (uint jj=0; jj<JN_C; jj++) {
+                uint j = j0 + jj;
+                dst[jj]  = dst[jj]*w_sh[j] + dsb*a_sh[j];
+                dstT[jj] = dstT[jj]*wi + ai*dsb_sh[j];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }__RESET__
+    }
+    for (uint jj=0; jj<JN_C; jj++) dh_in_out[hrow + j0 + jj] __FIN__ dst[jj];
+"""
+    src = (src.replace("__WL__", wl).replace("__DW__", dw).replace("__RESET__", reset)
+              .replace("__FIN__", fin)
+              .replace("__DR__", dot("dr", "stT[{jj}]", "dy_sh[{j}]"))
+              .replace("__DA__", dot("da", "stT[{jj}]", "dsb_sh[{j}]"))
+              .replace("__RED5__", "".join(red(x) for x in ("dw", "dkv", "dvv", "db", "dsb"))))
+    hdr = _hdr_v3(H, T, P) + (_W_HELPERS if w_raw else "")
+    kern = mx.fast.metal_kernel(
+        name=f"wkv7_ckpt_bwd3_H{H}_T{T}_P{P}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"]
+                    + (["reset"] if docs else []),
+        output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
+        header=hdr, source=src, atomic_outputs=False,
+    )
+    _bwd3_cache[key] = kern
+    return kern
+
+
 def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
                                     w_raw: bool = False, docs: bool = False):
     """
@@ -552,9 +800,15 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
     N = T // CHUNK
 
     def run_fwd(r, w, k, v, a, b, h_in, extra):
-        res = _get_ckpt_fwd(H, T, w_raw, docs)(
+        if V3 and B * H <= V3_FWD_MAX_TG:      # малая сетка -- строку делят V3_FWD_P потоков
+            kern = _get_ckpt_fwd_v3(H, T, V3_FWD_P, w_raw, docs)
+            grid, tg = (B*H*D*V3_FWD_P, 1, 1), (D*V3_FWD_P, 1, 1)
+        else:
+            kern = _get_ckpt_fwd(H, T, w_raw, docs)
+            grid, tg = (B*H, D, 1), (1, D, 1)
+        res = kern(
             inputs=_ins([r, w, k, v, a, b], NATIVE_INPUTS) + [h_in.astype(mx.float32)] + extra,
-            grid=(B*H, D, 1), threadgroup=(1, D, 1),
+            grid=grid, threadgroup=tg,
             output_shapes=[(B,T,H,D), (B,H,D,D), (B,T,H,D), (B,H,N,D,D)],
             output_dtypes=[mx.float32]*4,
         )
@@ -566,12 +820,17 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
         _, _, sa_fwd, h_ckpts = outputs
         # mx.eval убран — Metal kernel принимает lazy tensors,
         # mx.compile запрещает eval внутри трансформаций
-        _bwd = (_get_ckpt_bwd_v2(H, T, w_raw, docs) if BWD_V2
-                else _get_ckpt_bwd(H, T, w_raw, docs))
+        if V3:
+            _bwd = _get_ckpt_bwd_v3(H, T, V3_BWD_P, w_raw, docs)
+            grid, tg = (B*H*D*V3_BWD_P, 1, 1), (D*V3_BWD_P, 1, 1)
+        else:
+            _bwd = (_get_ckpt_bwd_v2(H, T, w_raw, docs) if BWD_V2
+                    else _get_ckpt_bwd(H, T, w_raw, docs))
+            grid, tg = (B*H*D, 1, 1), (D, 1, 1)
         res = _bwd(
             inputs=(_ins([r, w, k, v, a, b], NATIVE_INPUTS)
                     + [x.astype(mx.float32) for x in [h_ckpts, sa_fwd, d_out, d_h_out]] + extra),
-            grid=(B*H*D, 1, 1), threadgroup=(D, 1, 1),
+            grid=grid, threadgroup=tg,
             output_shapes=[(B,T,H,D)]*6 + [(B,H,D,D)],
             output_dtypes=[mx.float32]*7,
             init_value=0.0 if docs else None,   # docs: dh_in копится (+=)

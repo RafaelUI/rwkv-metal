@@ -92,6 +92,12 @@ class PretrainConfig:
     grad_checkpoint: bool = False     # память в 2-3.5 раза меньше за ~15-20% скорости (MLX >= 0.32.5)
     loss_chunk_tokens: Optional[int] = None  # голова+лосс кусками по N позиций (checkpoint); None -- целиком
     cache_limit_gb: Optional[float] = None   # mx.set_cache_limit; None -- по умолчанию MLX (кэш входит в footprint)
+    # Выход WKV в тип модели (rwkv7_x070.CAST_WKV_OUTPUT) на время обучения: весь остаточный
+    # поток в bf16, как у официального RWKV-LM (его ядро отдаёт bf16) и у state_tune с 25.10.
+    # Без него fp32 из ядра течёт через весь поток, голову и сохранённые активации.
+    # Замер (29.12, 12x256, B16 T512, M4): 916 -> 725 мс/шаг, footprint 6.93 -> 4.32 ГБ.
+    # Только arch="x070". По умолчанию выключено -- решение владельца по A/B качества.
+    cast_wkv_output: bool = False
 
     # ── Чекпоинты ─────────────────────────────────────────────────────────────
     checkpoint_dir: str  = "checkpoints"

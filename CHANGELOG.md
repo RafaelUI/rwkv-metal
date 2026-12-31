@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **WKV kernels v3 are the default** (`wkv7_checkpoint.V3`; `WKV_V3=0` restores v2).
+  The backward kernel splits each state column across 4 SIMD lanes (`simd_shuffle_xor`
+  reductions) instead of holding three 64-float arrays per thread; the forward kernel
+  splits rows across 2 lanes when `B·H <= 32`. Only the summation order changes
+  (~2.5e-7 vs v2). WKV fwd+bwd: 23.3 -> 10.7 ms (B16 T512 H4), 9.8 -> 5.4 ms (B1 T512 H32);
+  pretrain step 0.83-0.92x of v2 on six shapes; A/B quality 12x256, 3 seeds:
+  +0.000 [-0.001; +0.002]. Gate: `tests/test_wkv_v3.py`.
+- The LM loss mean (`RWKV7X070.loss`, `_loss_chunked`) and the sequential-backward CE sum
+  are accumulated in fp32. With bf16 logits the reported loss value used to be rounded
+  to bf16; gradients are unchanged.
+
+### Added
+
+- `PretrainConfig.cast_wkv_output` / `--cast_wkv_output` (default off): WKV output in the
+  model dtype during pretraining (bf16 residual stream). 1.5-1.6x faster and -35-40 %
+  memory, but it **hurts deep models**: 24x256 A/B +0.014 nats [+0.012; +0.016].
+  Not recommended for pretraining; see `HANDOFF_opt2912.md`.
+- `rwkv7_x070.RESID_FP32` (experimental, default off): fp32 residual stream with bf16
+  branch inputs, to be used with `CAST_WKV_OUTPUT`. Bitwise no-op when off.
+
 ## 0.5.0
 
 0.4.2 was prepared but never released; its changes (MLX 0.32.5 and the items

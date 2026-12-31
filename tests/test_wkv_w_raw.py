@@ -100,11 +100,15 @@ def test_kernel_raw_matches_bf16():
 
 
 def _clear_kernel_caches():
-    for c in (CK._fwd_cache, CK._bwd_cache, CK._bwd2_cache, K._ckpt_cache, K._ckpt_state_cache):
+    for c in (CK._fwd_cache, CK._bwd_cache, CK._bwd2_cache, CK._fwd3_cache, CK._bwd3_cache,
+              K._ckpt_cache, K._ckpt_state_cache):
         c.clear()
 
 
 def test_mutation_wrong_derivative_is_caught():
+    # мутирует загрузку w обратных ядер v1/v2; у v3 -- своя (_V3_DW_FACTOR, tests/test_wkv_v3.py)
+    old_v3 = CK.V3
+    CK.V3 = False
     saved = CK._W_RAW_LOAD
     CK._W_RAW_LOAD = saved.replace("(_s * (1.0f - _s))", "_s")
     _clear_kernel_caches()
@@ -114,6 +118,7 @@ def test_mutation_wrong_derivative_is_caught():
         assert errs["out"] <= 1e-6, errs
     finally:
         CK._W_RAW_LOAD = saved
+        CK.V3 = old_v3
         _clear_kernel_caches()
 
 

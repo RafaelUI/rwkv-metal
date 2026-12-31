@@ -91,6 +91,25 @@ CAST_WKV_OUTPUT = False
 # 5.7 % (приведение выхода WKV: 12.0 %).
 CAST_DENSE_INPUT = False
 
+# ─────────────────────────────────────────────────────────────────────────
+# ОСТАТОЧНЫЙ ПОТОК В FP32 ПРИ BF16-ВЕТКАХ (30.12), ЭКСПЕРИМЕНТ, по умолчанию ВЫКЛЮЧЕН.
+#
+# С CAST_WKV_OUTPUT весь поток -- bf16, и сумма x = x + h округляется до 8 бит мантиссы на
+# каждом слое. Замер (opt2912, 30.12): на 12x256 это не вредит (-0.002 [-0.003; -0.000]),
+# на 24x256 -- вредит (+0.014 [+0.012; +0.016] ната), ошибка градиента к fp32 в худшем слое
+# 0.026 -> 0.163. Здесь поток x держится в fp32 (как master-копия суммы), а ВХОДЫ ветвей
+# (выходы ln1/ln2/ln_out) приводятся к типу весов: матмулы, WKV-вход и сохранённые активации
+# ветвей -- bf16, накопление суммы по глубине -- fp32. Имеет смысл вместе с CAST_WKV_OUTPUT.
+# Флаг читается на каждом проходе.
+RESID_FP32 = False
+
+
+def _branch_in(y, ln):
+    """Вход ветви из fp32-потока -> тип весов нормировки (только при RESID_FP32)."""
+    if RESID_FP32 and y.dtype != ln.weight.dtype:
+        return y.astype(ln.weight.dtype)
+    return y
+
 
 def dense(layer, x):
     """Плотная проекция; при CAST_DENSE_INPUT и входе не в типе веса -- матмул в типе веса."""
@@ -333,7 +352,7 @@ class RWKVBlock(nn.Module):
                 tmix_prev = mx.broadcast_to(s0.tmix_shift.astype(x.dtype), (B, 1, x.shape[-1]))
             if cmix_prev is None:
                 cmix_prev = mx.broadcast_to(s0.cmix_shift.astype(x.dtype), (B, 1, x.shape[-1]))
-        x1 = self.ln1(x)
+        x1 = _branch_in(self.ln1(x), self.ln1)
         if return_state:
             h, v_first, h_out = self.tmix(x1, v_first, x_prev=tmix_prev,
                                           h_in=h_in, mask=mask, return_state=True,
@@ -342,7 +361,7 @@ class RWKVBlock(nn.Module):
             h, v_first = self.tmix(x1, v_first, x_prev=tmix_prev, h_in=h_in,
                                    mask=mask, doc_start=doc_start)
         x = x + h
-        x2 = self.ln2(x)
+        x2 = _branch_in(self.ln2(x), self.ln2)
         x = x + self.cmix(x2, x_prev=cmix_prev, doc_start=doc_start)
         if return_state:
             return x, v_first, h_out, gather_last(x1, end_idx), gather_last(x2, end_idx)
@@ -405,6 +424,8 @@ class RWKV7X070(nn.Module):
         пересчёт активаций ничего не экономит.
         """
         x = self.ln0(self.emb(idx))
+        if RESID_FP32:
+            x = x.astype(mx.float32)
         v_first = None
 
         if doc_start is not None and not return_state and state is None:
@@ -415,7 +436,7 @@ class RWKV7X070(nn.Module):
                     )(x, v_first)
                 else:
                     x, v_first = block(x, v_first, mask=mask, doc_start=doc_start)
-            return self.ln_out(x)
+            return _branch_in(self.ln_out(x), self.ln_out)
 
         if not return_state and state is None:
             for block in self.blocks:
@@ -423,7 +444,7 @@ class RWKV7X070(nn.Module):
                     x, v_first = _nn_checkpoint(block)(x, v_first)
                 else:
                     x, v_first = block(x, v_first)
-            return self.ln_out(x)
+            return _branch_in(self.ln_out(x), self.ln_out)
 
         wkvs, tshifts, cshifts = [], [], []
         for i, block in enumerate(self.blocks):
@@ -440,7 +461,7 @@ class RWKV7X070(nn.Module):
                 x, v_first = block(x, v_first, h_in=h_in, mask=mask,
                                    tmix_prev=tprev, cmix_prev=cprev, doc_start=doc_start)
 
-        h = self.ln_out(x)
+        h = _branch_in(self.ln_out(x), self.ln_out)
         if return_state:
             return h, RWKVState.stack(wkvs, tshifts, cshifts)
         return h
@@ -479,9 +500,12 @@ class RWKV7X070(nn.Module):
             return self._loss_chunked(idx, targets, int(chunk))
         logits = self(idx)
         B, T, V = logits.shape
+        # Среднее -- в fp32. При bf16-логитах (CAST_WKV_OUTPUT) CE по токену -- bf16, и среднее
+        # в bf16 округляло ЗНАЧЕНИЕ лосса (14.125 вместо 14.136; лог, val); градиент от этого не
+        # зависит (побитно тот же). При fp32-логитах приведение -- тождество.
         return nn.losses.cross_entropy(
             logits.reshape(B * T, V), targets.reshape(B * T)
-        ).mean()
+        ).astype(mx.float32).mean()
 
     def _loss_chunked(self, idx, targets, chunk: int):
         """Голова и лосс кусками по `chunk` позиций, каждый кусок -- checkpoint.
@@ -503,8 +527,8 @@ class RWKV7X070(nn.Module):
 
         def piece(hc, tc):
             logits = dense(self.head, hc)
-            if fast_ce is not None:
-                return fast_ce(logits, tc).sum()
+            if fast_ce is not None:      # сумма в fp32: при bf16-логитах CE по токену -- bf16
+                return fast_ce(logits, tc).astype(mx.float32).sum()
             return nn.losses.cross_entropy(logits, tc).astype(mx.float32).sum()
 
         total = mx.array(0.0, dtype=mx.float32)

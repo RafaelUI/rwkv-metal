@@ -107,6 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Голова и лосс кусками по N позиций (имеет смысл с --cache_limit_gb)")
     hw.add_argument("--cache_limit_gb", type=float, default=None,
                     help="mx.set_cache_limit на прогон (кэш MLX входит в footprint)")
+    hw.add_argument("--cast_wkv_output", action="store_true", default=None,
+                    help="Выход WKV в тип модели: весь поток bf16 (быстрее, меньше памяти; только x070)")
 
     # Чекпоинты
     ckpt = p.add_argument_group("Чекпоинты")
@@ -157,6 +159,7 @@ def main(argv=None):
 
     bool_flags = {
         "grad_checkpoint": args.grad_checkpoint,
+        "cast_wkv_output": args.cast_wkv_output,
         "save_best_only":  args.save_best_only,
         "wandb":           args.wandb,
     }

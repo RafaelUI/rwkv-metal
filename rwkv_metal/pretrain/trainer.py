@@ -199,6 +199,20 @@ def pretrain(cfg: PretrainConfig):
     Args:
         cfg: PretrainConfig с параметрами обучения
     """
+    # cfg.cast_wkv_output -- флаг модуля x070 на время прогона (как в state_tune), потом прежний
+    from ..model import rwkv7_x070 as _x070
+    saved = _x070.CAST_WKV_OUTPUT
+    if getattr(cfg, "cast_wkv_output", False):
+        if cfg.arch != "x070":
+            raise ValueError('cast_wkv_output поддерживается только arch="x070"')
+        _x070.CAST_WKV_OUTPUT = True
+    try:
+        return _pretrain(cfg)
+    finally:
+        _x070.CAST_WKV_OUTPUT = saved
+
+
+def _pretrain(cfg: PretrainConfig):
     from ..model.rwkv7 import RWKV7, init_weights
     from ..model.rwkv7_x070 import RWKV7X070
     from ..model.x070_init import init_x070
