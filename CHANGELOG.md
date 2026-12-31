@@ -19,10 +19,16 @@
 
 - `PretrainConfig.cast_wkv_output` / `--cast_wkv_output` (default off): WKV output in the
   model dtype during pretraining (bf16 residual stream). 1.5-1.6x faster and -35-40 %
-  memory, but it **hurts deep models**: 24x256 A/B +0.014 nats [+0.012; +0.016].
-  Not recommended for pretraining; see `HANDOFF_opt2912.md`.
-- `rwkv7_x070.RESID_FP32` (experimental, default off): fp32 residual stream with bf16
-  branch inputs, to be used with `CAST_WKV_OUTPUT`. Bitwise no-op when off.
+  memory, but it **hurts deep models**: 24x256, 5 seeds, +0.0074 nats [-0.0012; +0.0160]
+  vs the fp32 stream, worse on 4 of 5 seeds. Not recommended for pretraining; see
+  `HANDOFF_opt2912.md`.
+- `PretrainConfig.bf16_branches` / `--bf16_branches` (default off): hybrid precision --
+  fp32 residual stream, bf16 branches (`rwkv7_x070.CAST_WKV_OUTPUT` + `RESID_FP32` for the
+  duration of `pretrain()`; implies `cast_wkv_output`). 24x256: step 1.27x faster than the
+  fp32 stream, -33 % memory; quality +0.0007 nats [-0.0055; +0.0069] over 5 seeds
+  (1500 steps), +0.002 over 3 seeds at 4500 steps with mixed signs. Only `arch="x070"`.
+  When off, module flags are not touched (bitwise unchanged). Gate:
+  `tests/test_pretrain_bf16_branches.py` (9 mutations).
 
 ## 0.5.0
 

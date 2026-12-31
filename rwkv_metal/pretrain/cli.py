@@ -109,6 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="mx.set_cache_limit на прогон (кэш MLX входит в footprint)")
     hw.add_argument("--cast_wkv_output", action="store_true", default=None,
                     help="Выход WKV в тип модели: весь поток bf16 (быстрее, меньше памяти; только x070)")
+    hw.add_argument("--bf16_branches", action="store_true", default=None,
+                    help="Гибрид: поток fp32, ветви bf16 (x1.27, -33%% памяти, качество ~fp32-потока; только x070)")
 
     # Чекпоинты
     ckpt = p.add_argument_group("Чекпоинты")
@@ -160,6 +162,7 @@ def main(argv=None):
     bool_flags = {
         "grad_checkpoint": args.grad_checkpoint,
         "cast_wkv_output": args.cast_wkv_output,
+        "bf16_branches":   args.bf16_branches,
         "save_best_only":  args.save_best_only,
         "wandb":           args.wandb,
     }

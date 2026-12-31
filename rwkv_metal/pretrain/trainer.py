@@ -199,17 +199,22 @@ def pretrain(cfg: PretrainConfig):
     Args:
         cfg: PretrainConfig с параметрами обучения
     """
-    # cfg.cast_wkv_output -- флаг модуля x070 на время прогона (как в state_tune), потом прежний
+    # cfg.cast_wkv_output / cfg.bf16_branches -- флаги модуля x070 на время прогона (как в
+    # state_tune), потом прежние. Выключенное поле флаг не трогает: выкл. -- побитно прежнее.
     from ..model import rwkv7_x070 as _x070
-    saved = _x070.CAST_WKV_OUTPUT
-    if getattr(cfg, "cast_wkv_output", False):
-        if cfg.arch != "x070":
-            raise ValueError('cast_wkv_output поддерживается только arch="x070"')
+    saved = (_x070.CAST_WKV_OUTPUT, _x070.RESID_FP32)
+    cast = bool(getattr(cfg, "cast_wkv_output", False))
+    hyb = bool(getattr(cfg, "bf16_branches", False))
+    if (cast or hyb) and cfg.arch != "x070":
+        raise ValueError('cast_wkv_output и bf16_branches поддерживаются только arch="x070"')
+    if cast or hyb:
         _x070.CAST_WKV_OUTPUT = True
+    if hyb:
+        _x070.RESID_FP32 = True
     try:
         return _pretrain(cfg)
     finally:
-        _x070.CAST_WKV_OUTPUT = saved
+        _x070.CAST_WKV_OUTPUT, _x070.RESID_FP32 = saved
 
 
 def _pretrain(cfg: PretrainConfig):
