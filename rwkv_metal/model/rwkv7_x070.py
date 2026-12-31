@@ -476,7 +476,16 @@ class RWKV7X070(nn.Module):
                           return_state=True)
         return st
 
+    # True -- загружено из файла без головы ЯМ (convert.load_pretrained): голова -- нули
+    lm_head_missing = False
+
+    def _need_head(self):
+        if self.lm_head_missing:
+            raise ValueError("у модели нет головы ЯМ (в файле не было head.weight): это векторная "
+                             "модель -- берите body() / Embedder, а не логиты")
+
     def __call__(self, idx, mask=None, doc_start=None):
+        self._need_head()
         if mask is None and doc_start is None:
             return dense(self.head, self.body(idx))
         return dense(self.head, self.body(idx, mask=mask, doc_start=doc_start))
@@ -486,6 +495,7 @@ class RWKV7X070(nn.Module):
         sum(w * ce) / sum(w) (0 -- токен не учится: паддинг упаковки, промпт);
         отрицательный вес -- мягкий unlikelihood (weighted_token_loss).
         mask/doc_start -- см. body (упаковка документов)."""
+        self._need_head()
         if weights is not None or mask is not None or doc_start is not None:
             logits = self(idx, mask=mask, doc_start=doc_start)
             B, T, V = logits.shape

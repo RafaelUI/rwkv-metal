@@ -95,6 +95,14 @@ modelling. For the World vocab that is id `0`, which is unmapped in
 `rwkv_vocab_v20230424.txt`. For a BPE vocab, use a special token. `BPETokenizer`
 exposes `.terminator_id`, which prefers `<eos>`, falls back to `<pad>`, then `0`.
 
+**A trained embedding model fixes its own terminator.** Use the one it was trained
+with: the 0.4B RWKV7 vector model (`rwkv7-0.4b-embed-*.pth`) expects `65535`, and
+with the default `0` its vectors come out different without any error (query vs
+answer / query vs unrelated: 0.923 / 0.690 at `0`, 0.898 / 0.576 at `65535`; its
+instruction prefix goes on the query only). Such a file has no LM head:
+`load_pretrained` loads it with a zero head and `model.lm_head_missing = True`,
+`model(...)` and `model.loss` raise, `body()` and `Embedder` work.
+
 This is worth measuring rather than assuming. On 200 held-out Russian retrieval
 rows with an untrained ru60m base:
 

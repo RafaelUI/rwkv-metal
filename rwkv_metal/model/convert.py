@@ -156,8 +156,9 @@ def convert(z, n_layer, H, S, transposed=None):
         'emb.weight': z['emb.weight'],
         'ln0.weight': z['blocks.0.ln0.weight'], 'ln0.bias': z['blocks.0.ln0.bias'],
         'ln_out.weight': z['ln_out.weight'], 'ln_out.bias': z['ln_out.bias'],
-        'head.weight': z['head.weight'],
     }
+    if 'head.weight' in z:          # у векторной модели головы ЯМ нет (load_pretrained, 01.01)
+        out['head.weight'] = z['head.weight']
     for i in range(n_layer):
         b = f'blocks.{i}.'; att = b + 'att.'; ffn = b + 'ffn.'; P = b + 'tmix.'
         out[b + 'ln1.weight'] = z[b + 'ln1.weight']; out[b + 'ln1.bias'] = z[b + 'ln1.bias']
@@ -401,6 +402,15 @@ def load_pretrained(pth_path, config=None, verbose=True, param_dtype=None):
     m = RWKV7X070(config, ranks=_ranks_from_shapes(
         lambda k: z[k].shape if k in z else None, n_layer, D))
     conv = convert(z, n_layer, H, S)
+    # Файл без головы ЯМ (векторная модель, например rwkv7-0.4b-embed-*.pth, 01.01): вектор --
+    # выход базы, голова не нужна. Голова -- нули, модель помечена: model(...) и loss отказывают
+    # (иначе тихие равномерные логиты), body / Embedder / реранкер работают.
+    no_head = 'head.weight' not in conv
+    if no_head:
+        conv['head.weight'] = mx.zeros((V, D), dtype=z['emb.weight'].dtype)
+        if verbose:
+            print("в файле нет head.weight: голова ЯМ -- нули (lm_head_missing); "
+                  "model(...)/loss недоступны, body/Embedder работают")
 
     model_keys = set(k for k, _ in tree_flatten(m.parameters()))
     conv_keys = set(conv.keys())
@@ -423,6 +433,7 @@ def load_pretrained(pth_path, config=None, verbose=True, param_dtype=None):
 
     m.update(tree_unflatten(list(conv.items())))
     mx.eval(m.parameters())
+    m.lm_head_missing = no_head
     return m, config
 
 

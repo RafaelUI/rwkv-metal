@@ -293,6 +293,7 @@ def value_and_grad(model, x: mx.array, y: mx.array, loss_chunk: Optional[int] = 
     weights [B, T] -- вес лосса на токен (как `RWKV7X070.loss`): лосс --
     sum(w * ce) / sum(w). mask / doc_start -- упаковка документов (`body`).
     Без них путь побитно прежний."""
+    getattr(model, "_need_head", lambda: None)()   # голова ЯМ нужна (файл без неё -- отказ)
     global CALLS
     CALLS += 1
     blocks = model.blocks
@@ -345,6 +346,7 @@ def value_and_grad_tchunk(model, x: mx.array, y: mx.array, t_chunk: int,
 
     carry=False -- отрицательный контроль для гейта: куски не передают состояние
     (каждый стартует с нулей / state0), то есть это ДРУГАЯ модель."""
+    getattr(model, "_need_head", lambda: None)()   # голова ЯМ нужна (файл без неё -- отказ)
     assert t_chunk > 0
     assert not _ws.streaming(model), "куски по T с подкачкой весов не поддержаны"
     assert not stem_keys(model), "куски по T: основание (emb/ln0) не обучается"
