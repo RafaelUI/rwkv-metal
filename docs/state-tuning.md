@@ -187,6 +187,19 @@ fp32-trained one by −0.007 to +0.013 across bf16/fp16 and all three casts, so 
 default is the fastest, the WKV-output cast. `mx.compile` over the whole
 graph adds 5.5 % (1.101 → 1.041 s for the gradient, bit-identical).
 
+**The depth effect of a bf16 stream does not reach state-tuning (01.01).** In
+pretraining from scratch a pure bf16 residual stream costs ~+0.007 nats at 24 layers
+(see `docs/pretraining.md`). With the base frozen and only the state trained it does
+not: 200 steps, T 512, lr 3e-4, Russian prose, held-out works, 3 seeds, held-out loss
+read with an fp32 stream — g1d 0.4B `.pth` (bf16 stream) default 2.553–2.566 against
+fp32 stream 2.554–2.588 (−0.010 [−0.037; +0.017], the default better on 3/3 seeds) at
+604 against 904 ms per step; g1l 1.5B `.rwkvq` (fp16 stream) 2.271–2.274 against
+2.271–2.277 (−0.001 [−0.006; +0.005]) at 2764 against 2951 ms. The default stays.
+With one learning rate the fp32 stream learns the state faster and can overfit
+(0.4B seed 0: training loss 2.82 against 3.11, held-out +0.020). Note that
+`rwkv7_x070.RESID_FP32` does nothing here: state-tuning runs the block-by-block
+backward, which does not go through `body()`.
+
 ### Weight streaming (opt-in)
 
 Block-by-block backward keeps one block's activations in memory, but the weights
