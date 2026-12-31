@@ -251,6 +251,14 @@ Roughly 7–8× faster than a pure-Python einsum baseline on the same model, and
 verified against the Python reference (`wkv7_train_py`) to ~4e-8 — the level of
 float32 reassociation noise, against a 1e-5 test tolerance.
 
+Since 0.5.1 the training kernels are **v3**: each column of the state is split across
+4 SIMD lanes (`simd_shuffle_xor` reductions) instead of one thread holding three 64-float
+arrays. The old backward kernel spilled 800 bytes of registers per thread (Xcode GPU
+profile: 96 registers, ALU 4.7 %); v3 spills 192 and runs WKV fwd+bwd ~2.2× faster
+(23.3 → 10.2 ms at B16 T512 H4). A pretraining step takes 0.82–0.92 of its former time,
+and every fine-tuning path (LoRA, QLoRA, top layers, state-tuning, long sequences, packing)
+uses the same kernel. Only the summation order changes (~2.5e-7). `WKV_V3=0` restores v2.
+
 Three entry points, all sharing the same kernels:
 
 | | |

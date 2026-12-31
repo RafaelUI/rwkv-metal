@@ -56,4 +56,7 @@ class WorldTokenizer:
             _, tok = next(iter(ret[2])); toks.append(tok)
         return toks
     def decode(self, tokens):
-        return b''.join(self.idx2token[i] for i in tokens).decode('utf-8', errors='replace')
+        # 0 -- конец текста (<|endoftext|>): в словаре World его нет, байтов у него нет. Пропускается,
+        # иначе цикл генерации, дописавший 0 перед break, падал на decode (KeyError: 0, 31.12).
+        # Прочие неизвестные id -- по-прежнему KeyError.
+        return b''.join(self.idx2token[i] for i in tokens if i != 0).decode('utf-8', errors='replace')

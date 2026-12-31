@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 ### Changed
 
@@ -17,6 +17,20 @@
 - WKV v3 backward: column scalars are read from threadgroup memory at the point of use instead of
   being copied to registers, and a redundant barrier is removed. Bitwise identical; WKV fwd+bwd
   -3.7 % (register-bound kernel: 96 temp registers, 192 B spill, per gpudebug).
+
+### Fixed
+
+- `WorldTokenizer.decode` skips token 0 (end of text, no bytes in the World vocab) instead of
+  raising `KeyError: 0`. Both generation loops in `docs/inference.md` appended 0 before `break`
+  and crashed as soon as the model finished its answer; the examples now check first.
+
+### Validated
+
+- Every fine-tuning path runs on the v3 kernels; v2 vs v3 through the public API on Russian
+  prose (0.4B `.pth`, 1.5B `.rwkvq`): LoRA (block-by-block and `grad_checkpoint`), QLoRA
+  (MLX 4-bit and `.rwkvq`), top layers, state-tuning, T 4096 with `t_chunk`, packed documents.
+  Held-out loss equal within ±0.001, same memory, step 0.89–1.00 of v2; `save_lora`/`load_lora`
+  round trip bitwise. Generation, `Embedder` and `Reranker` give v3/v2 differences of ~1e-6.
 
 ### Added
 

@@ -90,9 +90,9 @@ for _ in range(200):
     x = mx.array(generated)[None, :]
     logits = model(x)[0, -1]
     next_id = sample(logits, temperature=0.8, top_p=0.9)
-    generated.append(next_id)
-    if next_id == 0:            # end-of-text, if your tokenizer/model uses it
+    if next_id == 0:            # end-of-text: the model finished its answer
         break
+    generated.append(next_id)
 
 print(tok.decode(generated[len(ids):]))
 ```
@@ -124,9 +124,9 @@ logits = model.head(h[:, -1])
 generated = []
 for _ in range(200):
     next_id = sample(logits[0], temperature=0.8, top_p=0.9)
-    generated.append(next_id)
-    if next_id == 0:
+    if next_id == 0:            # end-of-text
         break
+    generated.append(next_id)
     h, state = model.body(mx.array([[next_id]]), state=state, return_state=True)
     logits = model.head(h[:, -1])
 

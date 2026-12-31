@@ -165,6 +165,8 @@ rk.pretrain(cfg)
 | `grad_checkpoint` | bool | False | Recompute activations in backward to save RAM. |
 | `loss_chunk_tokens` | int \| None | None | Compute head + loss in pieces of N positions, each a checkpoint (logits recomputed in backward). Pays off only together with `cache_limit_gb`. |
 | `cache_limit_gb` | float \| None | None | `mx.set_cache_limit` for the run. The MLX buffer cache counts toward the process footprint. |
+| `bf16_branches` | bool | False | Hybrid precision: fp32 residual stream, bf16 branches. ~1.27× faster, −33 % memory, quality ≈ fp32 stream (see *Residual stream* below). `x070` only. |
+| `cast_wkv_output` | bool | False | Pure bf16 residual stream. Faster still, but **hurts deep models** — not recommended (see below). `x070` only. |
 | `checkpoint_dir` | str | `checkpoints` | Where checkpoints are written. |
 | `resume` | bool | True | Auto-resume from the latest checkpoint if present. |
 | `save_every` | int | 500 | Save the `latest` checkpoint every N steps. |
@@ -300,6 +302,32 @@ files and a speed bump.
   activations, not weights.
 - On larger models (430M+, and any LoRA on 1.5B bases) bf16 is the difference
   between *fits in 16 GB* and *does not*.
+
+### Residual stream: fp32 by default, `bf16_branches` as the fast option
+
+The WKV kernel returns fp32, so in a bf16 model the residual stream `x = x + h`, the head and
+the saved activations run in fp32 after layer 0. Two options change that:
+
+| | step (24×256, M4) | memory | held-out loss vs default |
+|---|---|---|---|
+| default — fp32 stream | 1.00 | 1.00 | — |
+| `bf16_branches=True` — stream fp32, branches bf16 | **0.79** | **−33 %** | +0.0007 [−0.0055; +0.0069] (5 seeds) |
+| `cast_wkv_output=True` — everything bf16 | 0.76 | −35…40 % | **+0.0074** [−0.0012; +0.0160], worse on 4/5 seeds |
+
+(1500 steps, Russian prose, World tokenizer; differences taken per seed, 95 % t-interval.
+At 4500 steps / 3 seeds the hybrid is +0.002 with mixed signs.)
+
+**Why the pure bf16 stream hurts depth.** Rounding the stream to 8 mantissa bits on every
+layer costs nothing at 12 layers (−0.002) but shows at 24 (+0.007). Interventions on 24×256
+locate it: rounding only the stream *value* (+0.002) or only its *gradient* (+0.001) is within
+noise; rounding both gives +0.006 — nearly the whole loss — while bf16 branches add little.
+So keep the sum over depth in fp32; `bf16_branches` does exactly that and keeps every matmul,
+the WKV input and the branch activations in bf16. New precision tricks should be checked on
+≥24 layers: 12×256 does not show this effect.
+
+```bash
+rwkv-metal-pretrain --preset 25m --train_data data/train.bin --val_data data/val.bin --bf16_branches
+```
 
 ```python
 # Model-level control (outside the trainer):
