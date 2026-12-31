@@ -14,8 +14,15 @@
 - The LM loss mean (`RWKV7X070.loss`, `_loss_chunked`) and the sequential-backward CE sum
   are accumulated in fp32. With bf16 logits the reported loss value used to be rounded
   to bf16; gradients are unchanged.
+- WKV v3 backward: column scalars are read from threadgroup memory at the point of use instead of
+  being copied to registers, and a redundant barrier is removed. Bitwise identical; WKV fwd+bwd
+  -3.7 % (register-bound kernel: 96 temp registers, 192 B spill, per gpudebug).
 
 ### Added
+
+- `wkv7_checkpoint.NATIVE_GRADS` / `WKV_NATIVE_GRADS=1` (default off): the v3 backward kernel writes
+  dr..db directly in the primal dtype instead of fp32 + `astype`. Bitwise identical; pretrain step
+  -0.4...0.7 %. Note: `NATIVE_INPUTS` makes the compiled pretrain step 2-4 % *slower* -- keep it off.
 
 - `PretrainConfig.cast_wkv_output` / `--cast_wkv_output` (default off): WKV output in the
   model dtype during pretraining (bf16 residual stream). 1.5-1.6x faster and -35-40 %

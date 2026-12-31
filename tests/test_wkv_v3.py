@@ -172,3 +172,70 @@ def test_v3_mutation_wrong_derivative():
     finally:
         CK._V3_DW_FACTOR = orig
         CK._bwd3_cache.clear()
+
+
+# ── NATIVE_GRADS (31.12): градиенты r..b сразу в типе примала -- побитно то же, что fp32 + astype ──
+
+def _run_ng(ng, *args):
+    old = CK.NATIVE_GRADS
+    CK.NATIVE_GRADS = ng
+    try:
+        return _run(True, *args)
+    finally:
+        CK.NATIVE_GRADS = old
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("w_raw,docs", [(False, False), (True, False), (True, True)])
+def test_native_grads_bitwise(dtype, w_raw, docs):
+    B, T, H = 2, 64, 2
+    xs, h0, cot, cot_h = _inputs(B, T, H, dtype, w_raw)
+    reset = None
+    if docs:
+        reset = mx.zeros((B, T // 16), dtype=mx.int32)
+        reset[:, 2] = 1
+    ref = _run_ng(False, xs, h0, cot, cot_h, w_raw, reset)
+    got = _run_ng(True, xs, h0, cot, cot_h, w_raw, reset)
+    for n, a, b in zip(NAMES, got, ref):
+        assert a.dtype == b.dtype, (n, a.dtype, b.dtype)
+        assert mx.array_equal(a, b).item(), (n, _rel(a, b))
+    assert got[2].dtype == dtype and got[-1].dtype == mx.float32
+
+
+def test_native_grads_kernel_dtype():
+    # с флагом ядро действительно отдаёт тип примала (иначе гейт выше был бы тождеством)
+    seen = []
+    orig = CK._get_ckpt_bwd_v3
+    CK._get_ckpt_bwd_v3 = lambda *a, **kw: (seen.append(a[5] if len(a) > 5 else kw.get("gdtype")), orig(*a, **kw))[1]
+    try:
+        xs, h0, cot, cot_h = _inputs(2, 64, 2, mx.bfloat16, True)
+        _run_ng(True, xs, h0, cot, cot_h, True)
+        _run_ng(False, xs, h0, cot, cot_h, True)
+        xs32, *_ = _inputs(2, 64, 2, mx.float32, True)
+        _run_ng(True, xs32, h0, cot, cot_h, True)
+    finally:
+        CK._get_ckpt_bwd_v3 = orig
+    assert seen == [mx.bfloat16, mx.float32, mx.float32], seen
+
+
+def test_native_grads_mutation_wrong_cast_fails():
+    # отрицательный контроль: значение приводится к bf16 через half -- другое округление,
+    # побитная сверка обязана упасть
+    orig_mk = CK.mx.fast.metal_kernel
+
+    def mk(**kw):
+        if kw["name"].startswith("wkv7_ckpt_bwd3") and kw["name"].endswith("_gbfloat16_t"):
+            kw["source"] = kw["source"].replace("(wkv_gout_t)", "(wkv_gout_t)(half)")
+            kw["name"] += "_mut"
+        return orig_mk(**kw)
+    CK.mx.fast.metal_kernel = mk
+    CK._bwd3_cache.clear()
+    try:
+        xs, h0, cot, cot_h = _inputs(2, 64, 2, mx.bfloat16, True)
+        ref = _run_ng(False, xs, h0, cot, cot_h, True)
+        got = _run_ng(True, xs, h0, cot, cot_h, True)
+        same = all(mx.array_equal(a, b).item() for a, b in zip(got, ref))
+    finally:
+        CK.mx.fast.metal_kernel = orig_mk
+        CK._bwd3_cache.clear()
+    assert not same, "мутация приведения не поймана"

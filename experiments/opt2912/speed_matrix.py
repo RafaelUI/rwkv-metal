@@ -25,7 +25,12 @@ p.add_argument("--batch", type=int, default=16); p.add_argument("--ckpt", type=i
 p.add_argument("--rounds", type=int, default=6); p.add_argument("--k", type=int, default=3)
 p.add_argument("--arms", nargs="+", default=["base", "v3", "cast", "new"])
 a = p.parse_args()
-ARMS = {"base": (False, False, False), "v3": (True, False, False), "cast": (False, True, False), "new": (True, True, False), "hyb": (True, True, True)}
+# (V3, CAST_WKV_OUTPUT, RESID_FP32, NATIVE_INPUTS, NATIVE_GRADS)
+ARMS = {"base": (False, False, False, False, False), "v3": (True, False, False, False, False),
+        "cast": (False, True, False, False, False), "new": (True, True, False, False, False),
+        "hyb": (True, True, True, False, False), "v3n": (True, False, False, True, False),
+        "newn": (True, True, False, True, False), "hybn": (True, True, True, True, False),
+        "newg": (True, True, False, False, True), "hybg": (True, True, True, False, True)}
 
 def therm():
     try:
@@ -46,12 +51,12 @@ x, y = mx.array(xy[:, :-1]), mx.array(xy[:, 1:])
 
 steps = {}
 for arm in a.arms:
-    v3, cast, resid = ARMS[arm]
-    CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32 = v3, cast, resid
+    v3, cast, resid, nat, ng = ARMS[arm]
+    CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32, CK.NATIVE_INPUTS, CK.NATIVE_GRADS = v3, cast, resid, nat, ng
     steps[arm] = _make_step_simple(m, opt, cfg)
     for _ in range(2):                       # трассировка + прогрев при флагах своего плеча
         l, n = steps[arm](x, y); mx.eval(l, n)
-CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32 = False, False, False       # дальше флаги не читаются -- графы уже скомпилированы
+CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32, CK.NATIVE_INPUTS, CK.NATIVE_GRADS = False, False, False, False, False       # дальше флаги не читаются -- графы уже скомпилированы
 
 times = {arm: [] for arm in a.arms}
 ratios = {arm: [] for arm in a.arms}

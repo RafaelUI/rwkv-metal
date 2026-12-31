@@ -47,6 +47,13 @@ _bwd_cache: dict = {}
 # По умолчанию выключено (поведение прежнее); флаг читается на каждый вызов.
 NATIVE_INPUTS = os.environ.get("WKV_NATIVE_INPUTS", "0") != "0"
 
+# ── Градиенты обратного ядра v3 сразу в типе примала (31.12), ПО ВЫБОРУ ─────────
+# Раньше ядро отдавало dr/dw/dk/dv/da/db в fp32, и run_bwd приводил каждый к типу примала
+# (шесть копий [B, T, H, 64]). С флагом ядро пишет их в тип примала само (выходы v3 -- только
+# присваивание, накоплений нет; dh_in остаётся fp32): то же округление float -> bf16, что у astype.
+# Только для ядра v3. Флаг читается на каждый вызов (при трассировке mx.compile).
+NATIVE_GRADS = os.environ.get("WKV_NATIVE_GRADS", "0") != "0"
+
 # ── Затухание w из сырого значения внутри ядра (12.12), ПО ВЫБОРУ ──────────────
 # При w_raw=True вход `w` -- значение ДО активации (w0 + B(tanh(A(xw))) в x070),
 # ядро само считает w = exp(-e^-0.5 * sigmoid(raw)) в fp32, а обратное ядро
@@ -666,8 +673,14 @@ def _docs_bwd_v3():
 _V3_DW_FACTOR = "(-0.606531f * w_sh[i] * (wkv_sig(wraw_sh[i]) * (1.0f - wkv_sig(wraw_sh[i]))))"
 
 
-def _get_ckpt_bwd_v3(H: int, T: int, P: int, w_raw: bool = False, docs: bool = False):
-    key = (H, T, P, w_raw, docs)
+_GOUT = {mx.float32: "float", mx.bfloat16: "bfloat16_t", mx.float16: "half"}
+
+
+def _get_ckpt_bwd_v3(H: int, T: int, P: int, w_raw: bool = False, docs: bool = False,
+                     gdtype=mx.float32):
+    """gdtype -- тип выходов dr..db (NATIVE_GRADS); dh_in всегда fp32."""
+    gt = _GOUT[gdtype]
+    key = (H, T, P, w_raw, docs, gt)
     if key in _bwd3_cache: return _bwd3_cache[key]
     assert P in (2, 4, 8, 16), P
     red = lambda x: _xor_reduce(x, P)
@@ -719,18 +732,20 @@ def _get_ckpt_bwd_v3(H: int, T: int, P: int, w_raw: bool = False, docs: bool = F
                 dy_sh[i]=d_out[base+i]; sa_sh[i]=sa_fwd[base+i];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float ri=r_sh[i], wi=w_sh[i], ki=k_sh[i], ai=a_sh[i], bb=b_sh[i], dyi=dy_sh[i];
+            // скаляры столбца (r_sh[i], w_sh[i], ...) читаются из общей памяти в месте использования,
+            // без копий в регистры: регистров у ядра впритык (96, сброс 192 байта), копии стоили 3.7 %
+            // (31.12, gpudebug + wkv-замер; побитно то же)
 
             // dr[i] = sum_j h[j][i]*dy[j] -- состояние ДО реконструкции
 __DR__
-            if (q == 0) dr_out[base+i] = dr;
+            if (q == 0) dr_out[base+i] = (wkv_gout_t)dr;
 
-            float iwi = 1.0f/wi;
+            float iwi = 1.0f/w_sh[i];
             for (uint jj=0; jj<JN_C; jj++) {
                 uint j = j0 + jj;
-                stT[jj]   = (stT[jj] - v_sh[j]*ki - sa_sh[j]*bb) * iwi;
-                dst[jj]  += dyi*r_sh[j];
-                dstT[jj] += ri*dy_sh[j];
+                stT[jj]   = (stT[jj] - v_sh[j]*k_sh[i] - sa_sh[j]*b_sh[i]) * iwi;
+                dst[jj]  += dy_sh[i]*r_sh[j];
+                dstT[jj] += r_sh[i]*dy_sh[j];
             }
             float dw0=0.0f,dw1=0.0f, dkv0=0.0f,dkv1=0.0f, dvv0=0.0f,dvv1=0.0f;
             float db0=0.0f,db1=0.0f, dsb0=0.0f,dsb1=0.0f;
@@ -746,21 +761,21 @@ __DR__
             }
             float dw=dw0+dw1, dkv=dkv0+dkv1, dvv=dvv0+dvv1, db=db0+db1, dsb=dsb0+dsb1;__RED5__
             if (q == 0) {
-                dw_out[base+i] = __DW__;
-                dk_out[base+i] = dkv; dv_out[base+i] = dvv; db_out[base+i] = db;
+                dw_out[base+i] = (wkv_gout_t)(__DW__);
+                dk_out[base+i] = (wkv_gout_t)dkv; dv_out[base+i] = (wkv_gout_t)dvv; db_out[base+i] = (wkv_gout_t)db;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // барьер ПЕРЕД записью dsb_sh не нужен: прошлый шаг дочитал dsb_sh до своего последнего барьера
             if (q == 0) dsb_sh[i] = dsb;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // da[i] = sum_j h_prev[j][i]*dSb[j]
 __DA__
-            if (q == 0) da_out[base+i] = da;
+            if (q == 0) da_out[base+i] = (wkv_gout_t)da;
 
             for (uint jj=0; jj<JN_C; jj++) {
                 uint j = j0 + jj;
                 dst[jj]  = dst[jj]*w_sh[j] + dsb*a_sh[j];
-                dstT[jj] = dstT[jj]*wi + ai*dsb_sh[j];
+                dstT[jj] = dstT[jj]*w_sh[i] + a_sh[i]*dsb_sh[j];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }__RESET__
@@ -772,9 +787,10 @@ __DA__
               .replace("__DR__", dot("dr", "stT[{jj}]", "dy_sh[{j}]"))
               .replace("__DA__", dot("da", "stT[{jj}]", "dsb_sh[{j}]"))
               .replace("__RED5__", "".join(red(x) for x in ("dw", "dkv", "dvv", "db", "dsb"))))
-    hdr = _hdr_v3(H, T, P) + (_W_HELPERS if w_raw else "")
+    hdr = _hdr_v3(H, T, P) + f"typedef {gt} wkv_gout_t;\n" + (_W_HELPERS if w_raw else "")
     kern = mx.fast.metal_kernel(
-        name=f"wkv7_ckpt_bwd3_H{H}_T{T}_P{P}" + ("_wraw" if w_raw else "") + ("_docs" if docs else ""),
+        name=f"wkv7_ckpt_bwd3_H{H}_T{T}_P{P}" + ("_wraw" if w_raw else "") + ("_docs" if docs else "")
+             + ("" if gt == "float" else f"_g{gt}"),
         input_names=["r","w","k","v","a","b","h_ckpts","sa_fwd","d_out","d_h_out"]
                     + (["reset"] if docs else []),
         output_names=["dr_out","dw_out","dk_out","dv_out","da_out","db_out","dh_in_out"],
@@ -820,8 +836,13 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
         _, _, sa_fwd, h_ckpts = outputs
         # mx.eval убран — Metal kernel принимает lazy tensors,
         # mx.compile запрещает eval внутри трансформаций
+        gdt = [mx.float32] * 6
         if V3:
-            _bwd = _get_ckpt_bwd_v3(H, T, V3_BWD_P, w_raw, docs)
+            # типы приматов r..b одинаковые (тип модели); иначе -- fp32, как раньше
+            pd = primals[0].dtype
+            if NATIVE_GRADS and pd in _GOUT and all(p.dtype == pd for p in primals[:6]):
+                gdt = [pd] * 6
+            _bwd = _get_ckpt_bwd_v3(H, T, V3_BWD_P, w_raw, docs, gdt[0])
             grid, tg = (B*H*D*V3_BWD_P, 1, 1), (D*V3_BWD_P, 1, 1)
         else:
             _bwd = (_get_ckpt_bwd_v2(H, T, w_raw, docs) if BWD_V2
@@ -832,7 +853,7 @@ def make_wkv7_checkpoint_with_state(B: int, T: int, H: int, D: int = HEAD_SIZE,
                     + [x.astype(mx.float32) for x in [h_ckpts, sa_fwd, d_out, d_h_out]] + extra),
             grid=grid, threadgroup=tg,
             output_shapes=[(B,T,H,D)]*6 + [(B,H,D,D)],
-            output_dtypes=[mx.float32]*7,
+            output_dtypes=gdt + [mx.float32],
             init_value=0.0 if docs else None,   # docs: dh_in копится (+=)
         )
         # Приводим градиенты к dtype примала — нужно для bf16/fp16 моделей
