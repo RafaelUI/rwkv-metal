@@ -293,6 +293,14 @@ model = EmbeddingModel(base)          # the pooling head is trainable too
 finetune_embedding(model, batches, EmbedTrainConfig(), tasks.retrieval_loss)
 ```
 
+**Learning rate for full top-layer weights is lower than for adapters.** The same
+`prepare_top_layers` path trained as a language model (World g1d 0.4B, top 4 blocks, Russian
+prose, T 512 B 2, held-out works; 01.01): lr `1e-5` makes held-out loss *worse* (2.568 → 2.581
+in 40 steps; a 20-step warmup gives 2.578, freezing `ln_out` changes nothing), `3e-6` improves
+it (2.562 in 40 steps, 2.555 in 200), `1e-6` is close behind (2.556 in 200). LoRA r16 at `1e-4`
+on all layers reaches 2.544 in the same 200 steps at twice the step time (1.73 against 0.89 s).
+Start full-weight training around `3e-6`.
+
 ### Evaluation
 
 The held-out evaluation (`rwkv_metal.embedding.eval`) fills a batch by rows and

@@ -65,13 +65,16 @@ def run(arm):
     if arm == "ref":
         CK.V3, X.CAST_WKV_OUTPUT = False, False; mod = ref_model
     else:
-        CK.V3, X.CAST_WKV_OUTPUT = {"base": (False, False), "new": (True, True), "hyb": (True, True)}[arm]; mod = m
-        X.RESID_FP32 = arm == "hyb"
+        CK.V3, X.CAST_WKV_OUTPUT = (False, False) if arm == "base" else (True, True); mod = m
+        X.RESID_FP32 = arm.startswith("hyb")
+        X.HEAD_FP32 = arm in ("hyb_hf", "hyb_both"); X.LNX_FP32 = arm in ("hyb_lx", "hyb_both")
     out = [grads_of(mod, xb, yb) for xb, yb in evb]
     CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32 = False, False, False
+    X.HEAD_FP32 = X.LNX_FP32 = False
     return out
 
-R = {arm: run(arm) for arm in ("ref", "base", "new", "hyb")}
+ARMS = ("base", "new", "hyb", "hyb_hf", "hyb_lx", "hyb_both")
+R = {arm: run(arm) for arm in ("ref",) + ARMS}
 
 def group(k):
     if k.startswith("blocks."):
@@ -79,7 +82,7 @@ def group(k):
     return "emb" if k.startswith("emb") else ("head" if k.startswith("head") else "other")
 
 res = {"L": L, "D": D, "V": V, "T": T, "B": B, "warm": a.warm, "warm_loss": round(warm_loss, 4)}
-for arm in ("base", "new", "hyb"):
+for arm in ARMS:
     tot_num = tot_den = 0.0
     per = {}
     dl = []

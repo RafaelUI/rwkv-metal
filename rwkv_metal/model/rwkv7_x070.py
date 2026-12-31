@@ -110,6 +110,17 @@ def _branch_in(y, ln):
         return y.astype(ln.weight.dtype)
     return y
 
+# ── Остаток гибрида (01.01), ЭКСПЕРИМЕНТ, по умолчанию выключено (выкл. -- побитно прежнее) ──
+# HEAD_FP32: при RESID_FP32 вход головы (выход ln_out) остаётся fp32 -- голова считает от fp32-потока.
+# LNX_FP32: при CAST_WKV_OUTPUT GroupNorm ln_x считается над fp32-выходом WKV, к типу потока
+# приводится уже результат нормировки (а не вход). Гипотезы остатка +0.002 гибрида к v3 (HANDOFF).
+HEAD_FP32 = False
+LNX_FP32 = False
+
+
+def _head_in(y, ln):
+    return y if HEAD_FP32 else _branch_in(y, ln)
+
 
 def dense(layer, x):
     """Плотная проекция; при CAST_DENSE_INPUT и входе не в типе веса -- матмул в типе веса."""
@@ -291,7 +302,7 @@ class RWKV_Tmix_x070(nn.Module):
         # Приводится ВЫХОД, а не рекуррентность: h_out остаётся fp32 всегда,
         # иначе состояние потеряло бы точность и пошаговый путь разошёлся бы
         # со сплошным. См. CAST_WKV_OUTPUT наверху файла.
-        if CAST_WKV_OUTPUT:
+        if CAST_WKV_OUTPUT and not LNX_FP32:
             out = out.astype(x.dtype)
 
         # Порядок официала: ln_x (GroupNorm) ДО bonus
@@ -299,6 +310,8 @@ class RWKV_Tmix_x070(nn.Module):
         # reshape(B, T, D) подал бы [B,T,D] в MLX GroupNorm, и та усреднила бы
         # по ВСЕМ T внутри головы (утечка будущего при teacher-forcing).
         out = self.ln_x(out.reshape(B * T, D)).reshape(B, T, H, S)
+        if CAST_WKV_OUTPUT and LNX_FP32:
+            out = out.astype(x.dtype)
         bonus = (r * k * self.r_k).sum(axis=-1, keepdims=True) * v
         out = (out + bonus).reshape(B, T, D)
 
@@ -436,7 +449,7 @@ class RWKV7X070(nn.Module):
                     )(x, v_first)
                 else:
                     x, v_first = block(x, v_first, mask=mask, doc_start=doc_start)
-            return _branch_in(self.ln_out(x), self.ln_out)
+            return _head_in(self.ln_out(x), self.ln_out)
 
         if not return_state and state is None:
             for block in self.blocks:
@@ -444,7 +457,7 @@ class RWKV7X070(nn.Module):
                     x, v_first = _nn_checkpoint(block)(x, v_first)
                 else:
                     x, v_first = block(x, v_first)
-            return _branch_in(self.ln_out(x), self.ln_out)
+            return _head_in(self.ln_out(x), self.ln_out)
 
         wkvs, tshifts, cshifts = [], [], []
         for i, block in enumerate(self.blocks):
@@ -461,7 +474,7 @@ class RWKV7X070(nn.Module):
                 x, v_first = block(x, v_first, h_in=h_in, mask=mask,
                                    tmix_prev=tprev, cmix_prev=cprev, doc_start=doc_start)
 
-        h = _branch_in(self.ln_out(x), self.ln_out)
+        h = _head_in(self.ln_out(x), self.ln_out)
         if return_state:
             return h, RWKVState.stack(wkvs, tshifts, cshifts)
         return h

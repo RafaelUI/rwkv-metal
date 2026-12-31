@@ -28,6 +28,8 @@ OUTDIR = "/tmp/opt2912/real"
 
 p = argparse.ArgumentParser()
 p.add_argument("scenario"); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=0)
+p.add_argument("--lr", type=float, default=0); p.add_argument("--warmup", type=int, default=-1)
+p.add_argument("--freeze_ln_out", action="store_true"); p.add_argument("--tag", default="")
 a = p.parse_args()
 S = a.scenario
 arm = "v3" if CK.V3 else "v2"
@@ -92,6 +94,8 @@ else:
     L = len(model.blocks)
     if S == "top04":
         info = {"trainable": prepare_top_layers(model, 4)}
+        if a.freeze_ln_out:
+            model.ln_out.freeze()
     elif S == "qlora04_q4":
         from rwkv_metal.lora import quantize_base_model
         quantize_base_model(model, bits=4)
@@ -113,6 +117,10 @@ if S == "state15":
 else:
     lc = dict(lr=1e-5 if S == "top04" else 1e-4, max_steps=steps, log_every=0, warmup_steps=3,
               adapter_path=f"{OUTDIR}/{S}_{arm}.lora.safetensors")
+    if a.lr:
+        lc["lr"] = a.lr
+    if a.warmup >= 0:
+        lc["warmup_steps"] = a.warmup
     if S == "lora04_ckpt":
         lc.update(sequential_backward=False, grad_checkpoint=True)
     if S == "long04":
@@ -134,7 +142,7 @@ if S in ("lora04", "pack04", "qlora15"):
     del m2
 
 nonfinite = sum(not np.isfinite(l) for l in losses)
-rec = dict(scenario=S, arm=arm, T=T, B=B, steps=steps, load_s=round(load_s, 1), train_s=round(train_s, 1),
+rec = dict(scenario=S, tag=a.tag, lr=a.lr, warmup=a.warmup, freeze_ln_out=a.freeze_ln_out, arm=arm, T=T, B=B, steps=steps, load_s=round(load_s, 1), train_s=round(train_s, 1),
            step_ms=round(1000 * statistics.median(dts[3:]), 1), first=losses[0], last5=float(np.mean(losses[-5:])),
            losses=losses, heldout_before=ev0, heldout_after=ev1, roundtrip=rt, nonfinite=nonfinite,
            peak_mlx_gb=round(mx.get_peak_memory() / 1e9, 2))

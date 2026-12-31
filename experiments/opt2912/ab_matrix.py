@@ -30,6 +30,9 @@ TR, VA = z["train"].astype(np.int32), z["val"].astype(np.int32)
 ev_x = mx.array(np.stack([VA[i * T:(i + 1) * T] for i in range(a.n_eval)]))
 ev_y = mx.array(np.stack([VA[i * T + 1:(i + 1) * T + 1] for i in range(a.n_eval)]))
 ARMS = {"base": (False, False, False), "v3": (True, False, False), "rste": (True, False, False), "rbwd": (True, False, False), "rboth": (True, False, False), "new": (True, True, False), "hyb": (True, True, True)}
+# остаток гибрида (01.01): (HEAD_FP32, LNX_FP32) поверх плеча hyb
+EXTRA = {"hyb_hf": (True, False), "hyb_lx": (False, True), "hyb_both": (True, True)}
+for _k in EXTRA: ARMS[_k] = ARMS["hyb"]
 LR_MIN = 1e-4
 
 # ── «rste» (31.12): решающая проверка механизма поглощения. Счёт -- как в v3 (fp32-поток), но
@@ -85,6 +88,7 @@ print(f"L{L} D{D} V{V} T{T} B{B}: {a.steps} шагов, lr {a.lr}, сиды {a.s
 for seed in a.seeds:
     for arm in a.arms:
         CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32 = ARMS[arm]
+        X.HEAD_FP32, X.LNX_FP32 = EXTRA.get(arm, (False, False))
         RSTE[0] = arm if arm in ("rste", "rbwd", "rboth") else False
         cfg = PretrainConfig(n_layer=L, n_embd=D, vocab_size=V, head_size=64, ctx_len=T, batch_size=B,
                              lr=a.lr, resume=False, wandb=False)
@@ -120,4 +124,5 @@ for seed in a.seeds:
         del m, opt, step
         mx.clear_cache()
 CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32 = False, False, False
+X.HEAD_FP32 = X.LNX_FP32 = False
 print("ГОТОВО", flush=True)
