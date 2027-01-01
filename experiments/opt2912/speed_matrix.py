@@ -31,6 +31,8 @@ ARMS = {"base": (False, False, False, False, False), "v3": (True, False, False, 
         "hyb": (True, True, True, False, False), "v3n": (True, False, False, True, False),
         "newn": (True, True, False, True, False), "hybn": (True, True, True, True, False),
         "newg": (True, True, False, False, True), "hybg": (True, True, True, False, True)}
+LNX_ARMS = {"hybl"}          # гибрид + LNX_FP32 (GroupNorm над fp32-выходом WKV)
+ARMS["hybl"] = ARMS["hyb"]
 
 def therm():
     try:
@@ -53,9 +55,11 @@ steps = {}
 for arm in a.arms:
     v3, cast, resid, nat, ng = ARMS[arm]
     CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32, CK.NATIVE_INPUTS, CK.NATIVE_GRADS = v3, cast, resid, nat, ng
+    X.LNX_FP32 = arm in LNX_ARMS
     steps[arm] = _make_step_simple(m, opt, cfg)
     for _ in range(2):                       # трассировка + прогрев при флагах своего плеча
         l, n = steps[arm](x, y); mx.eval(l, n)
+X.LNX_FP32 = False
 CK.V3, X.CAST_WKV_OUTPUT, X.RESID_FP32, CK.NATIVE_INPUTS, CK.NATIVE_GRADS = False, False, False, False, False       # дальше флаги не читаются -- графы уже скомпилированы
 
 times = {arm: [] for arm in a.arms}

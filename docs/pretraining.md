@@ -165,7 +165,7 @@ rk.pretrain(cfg)
 | `grad_checkpoint` | bool | False | Recompute activations in backward to save RAM. |
 | `loss_chunk_tokens` | int \| None | None | Compute head + loss in pieces of N positions, each a checkpoint (logits recomputed in backward). Pays off only together with `cache_limit_gb`. |
 | `cache_limit_gb` | float \| None | None | `mx.set_cache_limit` for the run. The MLX buffer cache counts toward the process footprint. |
-| `bf16_branches` | bool | False | Hybrid precision: fp32 residual stream, bf16 branches. ~1.27× faster, −33 % memory, quality ≈ fp32 stream (see *Residual stream* below). `x070` only. |
+| `bf16_branches` | bool | False | Hybrid precision: fp32 residual stream, bf16 branches (GroupNorm `ln_x` over the fp32 WKV output). ~1.25× faster, −31…33 % memory, held-out loss not worse than the fp32 stream (see *Residual stream* below). `x070` only. |
 | `cast_wkv_output` | bool | False | Pure bf16 residual stream. Faster still, but **hurts deep models** — not recommended (see below). `x070` only. |
 | `checkpoint_dir` | str | `checkpoints` | Where checkpoints are written. |
 | `resume` | bool | True | Auto-resume from the latest checkpoint if present. |
@@ -311,11 +311,15 @@ the saved activations run in fp32 after layer 0. Two options change that:
 | | step (24×256, M4) | memory | held-out loss vs default |
 |---|---|---|---|
 | default — fp32 stream | 1.00 | 1.00 | — |
-| `bf16_branches=True` — stream fp32, branches bf16 | **0.79** | **−33 %** | +0.0007 [−0.0055; +0.0069] (5 seeds) |
+| `bf16_branches=True` — stream fp32, branches bf16 | **0.80** | **−31…33 %** | **−0.0061** [−0.0137; +0.0014], lower on 8/10 seeds |
 | `cast_wkv_output=True` — everything bf16 | 0.76 | −35…40 % | **+0.0074** [−0.0012; +0.0160], worse on 4/5 seeds |
 
 (1500 steps, Russian prose, World tokenizer; differences taken per seed, 95 % t-interval.
-At 4500 steps / 3 seeds the hybrid is +0.002 with mixed signs.)
+Since 01.01 `bf16_branches` also runs the GroupNorm `ln_x` over the fp32 WKV output and casts
+after it (`rwkv7_x070.LNX_FP32`); without that the hybrid was +0.0007 [−0.0055; +0.0069] over
+5 seeds and +0.002 at 4500 steps. Keeping the head input in fp32 as well did not help.
+Training is not bit-reproducible between runs — MLX accumulates the embedding gradient with
+atomics — so the same seed varies by ~0.01 from run to run; compare over many seeds.)
 
 **Why the pure bf16 stream hurts depth.** Rounding the stream to 8 mantissa bits on every
 layer costs nothing at 12 layers (−0.002) but shows at 24 (+0.007). Interventions on 24×256

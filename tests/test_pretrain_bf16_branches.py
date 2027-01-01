@@ -1,6 +1,7 @@
 """ГЕЙТ ГИБРИДА PRETRAIN (31.12): PretrainConfig.bf16_branches -- поток fp32, ветви bf16.
 
-Гибрид = флаги модуля x070 CAST_WKV_OUTPUT + RESID_FP32 на время pretrain(). Гейт проверяет:
+Гибрид = флаги модуля x070 CAST_WKV_OUTPUT + RESID_FP32 + LNX_FP32 (GroupNorm ln_x над fp32-выходом
+WKV, с 01.01) на время pretrain(). Гейт проверяет:
 
 1. УМОЛЧАНИЯ: поле выключено, флаги модуля выключены.
 2. CLI: --bf16_branches доходит до PretrainConfig; без него поле не выставляется.
@@ -9,7 +10,8 @@
    ни были на входе; после прогона, в т. ч. после исключения, -- прежние; arch="simple" -- отказ.
 4. СЕМАНТИКА в модели (L=4, D=128, bf16, веса со случайным шумом -- на инициализации x070
    o_proj и value нулевые, ветви ничего не дают): при гибриде поток между блоками fp32, выход
-   body (вход головы) -- bf16, логиты отличаются и от прежнего пути, и от чистого bf16;
+   body (вход головы) -- bf16, выход ветви time-mix -- bf16 (приведение после ln_x случилось), логиты
+   отличаются от прежнего пути, от чистого bf16 и от гибрида без LNX_FP32 (флаг действует);
    при чистом bf16 поток bf16; прежний путь -- поток fp32 (утечка из ядра WKV).
 
 МУТАЦИОННЫЕ КРЫШКИ (BB_MUT=...): правка вносится в исходник до импорта, гейт обязан упасть.
@@ -34,10 +36,13 @@ X070 = "rwkv_metal/model/rwkv7_x070.py"
 MUTATIONS = {
     "default":   (CFG, "    bf16_branches: bool = False", "    bf16_branches: bool = True"),
     "cli":       (CLI, '        "bf16_branches":   args.bf16_branches,\n', ""),
-    "noresid":   (TRN, "    if hyb:\n        _x070.RESID_FP32 = True", "    pass"),
+    "noresid":   (TRN, "        _x070.RESID_FP32 = True\n        _x070.LNX_FP32 = True", "        _x070.LNX_FP32 = True"),
+    "nolnx":     (TRN, "        _x070.RESID_FP32 = True\n        _x070.LNX_FP32 = True", "        _x070.RESID_FP32 = True"),
+    "lnx_pre":   (X070, "        if CAST_WKV_OUTPUT and not LNX_FP32:", "        if CAST_WKV_OUTPUT:"),
+    "lnx_post":  (X070, "        if CAST_WKV_OUTPUT and LNX_FP32:\n            out = out.astype(x.dtype)", "        if False:\n            out = out.astype(x.dtype)"),
     "nocast":    (TRN, "    if cast or hyb:\n        _x070.CAST_WKV_OUTPUT = True", "    if cast:\n        _x070.CAST_WKV_OUTPUT = True"),
-    "touch":     (TRN, "    if hyb:\n        _x070.RESID_FP32 = True", "    _x070.RESID_FP32 = hyb"),
-    "norestore": (TRN, "        _x070.CAST_WKV_OUTPUT, _x070.RESID_FP32 = saved", "        pass"),
+    "touch":     (TRN, "    if hyb:                         # гибрид", "    _x070.RESID_FP32 = hyb\n    if hyb:                         # гибрид"),
+    "norestore": (TRN, "        _x070.CAST_WKV_OUTPUT, _x070.RESID_FP32, _x070.LNX_FP32 = saved", "        pass"),
     "noarch":    (TRN, "    if (cast or hyb) and cfg.arch != \"x070\":", "    if False:"),
     "branch":    (X070, "    if RESID_FP32 and y.dtype != ln.weight.dtype:", "    if False:"),
     "stream":    (X070, "        if RESID_FP32:\n            x = x.astype(mx.float32)", "        if False:\n            x = x.astype(mx.float32)"),
@@ -100,7 +105,7 @@ trainer = importlib.import_module("rwkv_metal.pretrain.trainer")      # noqa: E4
 from rwkv_metal.model.x070_init import init_x070      # noqa: E402
 from rwkv_metal.pretrain.config import PretrainConfig  # noqa: E402
 
-FLAGS = ("CAST_WKV_OUTPUT", "RESID_FP32")
+FLAGS = ("CAST_WKV_OUTPUT", "RESID_FP32", "LNX_FP32")
 
 
 def _flags():
@@ -114,9 +119,9 @@ def _set(v):
 
 @pytest.fixture(autouse=True)
 def _clean_flags():
-    _set((False, False))
+    _set((False, False, False))
     yield
-    _set((False, False))
+    _set((False, False, False))
 
 
 def _cfg(**kw):
@@ -131,7 +136,7 @@ def _cfg(**kw):
 def test_defaults():
     c = _cfg()
     assert c.bf16_branches is False and c.cast_wkv_output is False
-    assert _flags() == (False, False)
+    assert _flags() == (False, False, False)
 
 
 # ── 2. CLI ───────────────────────────────────────────────────────────────────
@@ -152,7 +157,7 @@ def test_cli(monkeypatch):
 
 # ── 3. проводка pretrain() ───────────────────────────────────────────────────
 
-def _inside(cfg, monkeypatch, pre=(False, False)):
+def _inside(cfg, monkeypatch, pre=(False, False, False)):
     seen = []
     monkeypatch.setattr(trainer, "_pretrain", lambda c: seen.append(_flags()) or "ok")
     _set(pre)
@@ -161,11 +166,12 @@ def _inside(cfg, monkeypatch, pre=(False, False)):
     return seen[0]
 
 
-@pytest.mark.parametrize("pre", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("pre", [(False, False, False), (True, False, False), (False, True, False),
+                                 (True, True, True), (False, False, True)])
 def test_wiring(monkeypatch, pre):
-    assert _inside(_cfg(bf16_branches=True), monkeypatch, pre) == (True, True)
-    assert _inside(_cfg(bf16_branches=True, cast_wkv_output=True), monkeypatch, pre) == (True, True)
-    assert _inside(_cfg(cast_wkv_output=True), monkeypatch, pre) == (True, pre[1])
+    assert _inside(_cfg(bf16_branches=True), monkeypatch, pre) == (True, True, True)
+    assert _inside(_cfg(bf16_branches=True, cast_wkv_output=True), monkeypatch, pre) == (True, True, True)
+    assert _inside(_cfg(cast_wkv_output=True), monkeypatch, pre) == (True, pre[1], pre[2])
     assert _inside(_cfg(), monkeypatch, pre) == pre, "выключенное поле тронуло флаги модуля"
 
 
@@ -175,14 +181,14 @@ def test_restore_on_error(monkeypatch):
     monkeypatch.setattr(trainer, "_pretrain", boom)
     with pytest.raises(RuntimeError):
         trainer.pretrain(_cfg(bf16_branches=True))
-    assert _flags() == (False, False)
+    assert _flags() == (False, False, False)
 
 
 def test_arch(monkeypatch):
     monkeypatch.setattr(trainer, "_pretrain", lambda c: "ok")
     with pytest.raises(ValueError):
         trainer.pretrain(_cfg(arch="simple", bf16_branches=True))
-    assert _flags() == (False, False)
+    assert _flags() == (False, False, False)
 
 
 # ── 4. семантика в модели ────────────────────────────────────────────────────
@@ -203,32 +209,40 @@ def model():
 def _run(model, flags):
     m, idx = model
     _set(flags)
-    stream = []
-    orig = x070.RWKVBlock.__call__
+    stream, tmix = [], []
+    orig_b, orig_t = x070.RWKVBlock.__call__, x070.RWKV_Tmix_x070.__call__
 
-    def rec(self, *a, **kw):
-        out = orig(self, *a, **kw)
+    def rec_b(self, *a, **kw):
+        out = orig_b(self, *a, **kw)
         stream.append(out[0].dtype)
         return out
-    x070.RWKVBlock.__call__ = rec
+
+    def rec_t(self, *a, **kw):
+        out = orig_t(self, *a, **kw)
+        tmix.append(out[0].dtype)
+        return out
+    x070.RWKVBlock.__call__, x070.RWKV_Tmix_x070.__call__ = rec_b, rec_t
     try:
         h = m.body(idx)
         logits = m(idx)
         mx.eval(h, logits)
     finally:
-        x070.RWKVBlock.__call__ = orig
-        _set((False, False))
-    return stream, h, logits
+        x070.RWKVBlock.__call__, x070.RWKV_Tmix_x070.__call__ = orig_b, orig_t
+        _set((False, False, False))
+    return stream, tmix, h, logits
 
 
 def test_semantics(model):
-    s_old, h_old, l_old = _run(model, (False, False))
-    s_bf, h_bf, l_bf = _run(model, (True, False))
-    s_hy, h_hy, l_hy = _run(model, (True, True))
+    s_old, _, h_old, l_old = _run(model, (False, False, False))
+    s_bf, _, h_bf, l_bf = _run(model, (True, False, False))
+    s_h0, _, _, l_h0 = _run(model, (True, True, False))          # гибрид без GroupNorm над fp32
+    s_hy, t_hy, h_hy, l_hy = _run(model, (True, True, True))     # гибрид bf16_branches
     assert s_old[-1] == mx.float32, "прежний путь: ожидалась утечка fp32 в поток"
     assert all(d == mx.bfloat16 for d in s_bf), f"чистый bf16: поток {s_bf}"
     assert all(d == mx.float32 for d in s_hy), f"гибрид: поток {s_hy}"
+    assert all(d == mx.bfloat16 for d in t_hy), f"гибрид: выход time-mix {t_hy} (приведение после ln_x не случилось)"
     assert h_hy.dtype == mx.bfloat16, f"гибрид: вход головы {h_hy.dtype}"
     assert mx.isfinite(l_hy.astype(mx.float32)).all().item()
     assert not mx.array_equal(l_hy, l_old).item(), "гибрид не отличается от прежнего пути"
     assert not mx.array_equal(l_hy, l_bf).item(), "гибрид не отличается от чистого bf16"
+    assert not mx.array_equal(l_hy, l_h0).item(), "LNX_FP32 не действует: гибрид равен гибриду без него"

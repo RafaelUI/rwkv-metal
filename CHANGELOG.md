@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `PretrainConfig.bf16_branches` (default off) also runs the GroupNorm `ln_x` over the fp32
+  WKV output and casts after it (`rwkv7_x070.LNX_FP32`). 24x256, 10 seeds: held-out loss
+  −0.0061 [−0.0137; +0.0014] against the fp32 stream, lower on 8/10 (the hybrid without it:
+  +0.0007 over 5 seeds); step 0.80 of v2 (0.69 against 0.686 of the hybrid without it),
+  memory −31 %. Gate: 12 mutations.
+
+### Added
+
+- `load_pretrained` opens a `.pth` without an LM head (an embedding model such as the 0.4B
+  RWKV7 vector model): the head is zeros and `model.lm_head_missing = True`; `model(...)`,
+  `loss` and the block-by-block backward raise, `body()` / `Embedder` / the reranker work.
+  `docs/embedding.md`: such a model fixes its own terminator (65535 for that one).
+
+### Fixed
+
+- `tests/test_weight_stream.py` took the in-memory peak from one measurement, which varies
+  9.9–21.5 MB between runs, and failed without a defect; it takes the maximum of three.
+
+### Docs
+
+- `docs/embedding.md`: learning rate for full top-layer weights (0.4B, 4 blocks: `1e-5` makes
+  held-out loss worse, `3e-6` improves it).
+- `docs/state-tuning.md`: the depth cost of a bf16 stream does not reach state-tuning (0.4B
+  `.pth` and 1.5B `.rwkvq`, 3 seeds): the default stays.
+
 ## 0.5.1
 
 ### Changed
